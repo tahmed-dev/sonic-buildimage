@@ -57,7 +57,8 @@
         {%- set ipv6_addresses = ipv6_addresses.append(prefix) %}
     {%- endif %}
 {% endfor %}
-{% for (name, prefix) in VLAN_INTERFACE|pfx_filter %}
+{# Decap terms are installed in the default VRF, so skip VLAN interfaces bound to another VRF. #}
+{% for (name, prefix) in VLAN_INTERFACE|pfx_filter if not VLAN_INTERFACE.get(name, {}).get('vrf_name') %}
     {%- if prefix | ipv4 %}
         {%- set ipv4_vlan_addresses = ipv4_vlan_addresses.append(prefix) %}
     {%- endif %}
