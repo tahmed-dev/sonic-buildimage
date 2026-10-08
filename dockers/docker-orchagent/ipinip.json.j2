@@ -41,7 +41,8 @@
         {%- set subnet_decap.enable = true %}
     {%- endif %}
 {% endfor %}
-{% for (name, prefix) in INTERFACE|pfx_filter %}
+{# Decap terms are installed in the default VRF, so skip interfaces bound to another VRF. #}
+{% for (name, prefix) in INTERFACE|pfx_filter if not INTERFACE.get(name, {}).get('vrf_name') %}
     {%- if prefix | ipv4 %}
         {%- set ipv4_addresses = ipv4_addresses.append(prefix) %}
     {%- endif %}
@@ -49,7 +50,7 @@
         {%- set ipv6_addresses = ipv6_addresses.append(prefix) %}
     {%- endif %}
 {% endfor %}
-{% for (name, prefix) in PORTCHANNEL_INTERFACE|pfx_filter %}
+{% for (name, prefix) in PORTCHANNEL_INTERFACE|pfx_filter if not PORTCHANNEL_INTERFACE.get(name, {}).get('vrf_name') %}
     {%- if prefix | ipv4 %}
         {%- set ipv4_addresses = ipv4_addresses.append(prefix) %}
     {%- endif %}
@@ -57,7 +58,6 @@
         {%- set ipv6_addresses = ipv6_addresses.append(prefix) %}
     {%- endif %}
 {% endfor %}
-{# Decap terms are installed in the default VRF, so skip VLAN interfaces bound to another VRF. #}
 {% for (name, prefix) in VLAN_INTERFACE|pfx_filter if not VLAN_INTERFACE.get(name, {}).get('vrf_name') %}
     {%- if prefix | ipv4 %}
         {%- set ipv4_vlan_addresses = ipv4_vlan_addresses.append(prefix) %}

@@ -1161,6 +1161,34 @@ assert config == original, 'Rendering mutated the ConfigDB input'
         sample_output_file = os.path.join(self.test_dir, 'sample_output', utils.PYvX_DIR, 'ipinip_backend_no_storage.json')
         assert utils.cmp(sample_output_file, self.output_file), self.run_diff(sample_output_file, self.output_file)
 
+    def test_ipinip_skips_vrf_interfaces(self):
+        ipinip_file = os.path.join(self.test_dir, '..', '..', '..', 'dockers', 'docker-orchagent', 'ipinip.json.j2')
+        config = {
+            "DEVICE_METADATA": {"localhost": {"type": "LeafRouter", "sub_role": ""}},
+            "LOOPBACK_INTERFACE": {"Loopback0": {}, "Loopback0|10.1.0.1/32": {}},
+            "INTERFACE": {
+                "Ethernet0": {}, "Ethernet0|10.0.0.0/31": {},
+                "Ethernet4": {"vrf_name": "Vrf1"}, "Ethernet4|10.0.0.2/31": {}
+            },
+            "PORTCHANNEL_INTERFACE": {
+                "PortChannel1": {}, "PortChannel1|10.0.0.4/31": {},
+                "PortChannel2": {"vrf_name": "Vrf1"}, "PortChannel2|10.0.0.6/31": {}
+            },
+            "VLAN_INTERFACE": {
+                "Vlan100": {}, "Vlan100|192.168.0.1/24": {},
+                "Vlan130": {"vrf_name": "Vrf1"}, "Vlan130|192.168.130.1/24": {}
+            }
+        }
+        config_file = self.write_config_db_json(config)
+        try:
+            output = self.run_script(['-j', config_file, '-t', ipinip_file])
+        finally:
+            os.remove(config_file)
+
+        prefix = 'TUNNEL_DECAP_TERM_TABLE:IPINIP_TUNNEL:'
+        terms = sorted(key[len(prefix):] for entry in json.loads(output) for key in entry if key.startswith(prefix))
+        self.assertEqual(terms, ['10.0.0.0', '10.0.0.4', '10.1.0.1', '192.168.0.1'])
+
     def test_l2switch_template(self):
         argument = ['-k', 'Mellanox-SN2700', '--preset', 'l2', '-p', self.t0_port_config]
         output = self.run_script(argument)
