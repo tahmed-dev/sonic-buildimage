@@ -122,6 +122,13 @@ fi
 
 chown -R frr:frr /etc/frr/
 
+# zebra runs as frr and needs the redis socket, whose group GID is assigned on the host
+REDIS_SOCK_GID=$(stat -c %g /var/run/redis/redis.sock 2>/dev/null)
+if [ -n "$REDIS_SOCK_GID" ]; then
+    getent group "$REDIS_SOCK_GID" > /dev/null || groupadd -g "$REDIS_SOCK_GID" redis-host
+    usermod -a -G "$(getent group "$REDIS_SOCK_GID" | cut -d: -f1)" frr
+fi
+
 # Create sr0 interface for SRv6 support
 if ! ip link show sr0 > /dev/null 2>&1; then
     echo "Interface sr0 does not exist. Creating sr0..."

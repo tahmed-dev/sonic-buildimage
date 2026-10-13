@@ -57,3 +57,7 @@
 0131-zebra-don-t-map-a-VNI-less-VLAN-on-a-VLAN-aware-brid.patch
 0132-bgpd-zebra-lib-tools-EVPN-L3-multihoming-without-an-.patch
 0133-tests-add-EVPN-L3MH-no-L2VNI-topotest.patch
+# [lab] parts 2, 3 and 5
+0134-zebra-track-the-FPM-generation-on-locally-learned-MACs.patch
+0135-zebra-notify-dataplane-modules-of-FDB-nexthop-group-p.patch
+0136-SONiC-ONLY-dplane-fpm-sonic-add-app-db-deps.patch

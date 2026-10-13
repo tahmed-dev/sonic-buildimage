@@ -27,7 +27,7 @@ dependent_startup_wait_for={{ _wait }}
 {% endif %}
 
 [program:zebra]
-command=/usr/lib/frr/zebra -P 0 -s 90000000 -M dplane_fpm_sonic{{ ' -M snmp' if _snmp else '' }} --asic-offload=notify_on_offload{{ ' --kernel-mac-ext-learn' if _mac_ext_learn else '' }}
+command=/usr/lib/frr/zebra -P 0 -s 90000000 -M sonic_frr_redis_interface -M dplane_fpm_sonic{{ ' -M snmp' if _snmp else '' }} --asic-offload=notify_on_offload{{ ' --kernel-mac-ext-learn' if _mac_ext_learn else '' }}
 priority={{ _pbase }}
 autostart=false
 autorestart=false

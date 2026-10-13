@@ -102,6 +102,19 @@ class TestCfgGen(TestCase):
         extra_data = {"DEVICE_METADATA": {"localhost": {"subtype": "DualToR"}}}
         self.assertTrue(*self.run_case('zebra/zebra.conf.j2', 'zebra_frr_dualtor.conf', extra_data=extra_data))
 
+    def test_zebra_frr_evpn_es(self):
+        extra_data = {
+            "PORTCHANNEL": {"PortChannel01": {"system_mac": "02:00:00:00:01:01"}},
+            "EVPN_ETHERNET_SEGMENT": {
+                "PortChannel01": {"type": "TYPE_3_MAC_BASED", "esi": "AUTO", "df_pref": "50000"},
+                "PortChannel02": {"type": "TYPE_3_MAC_BASED", "esi": "AUTO"},
+                "PortChannel03": {"type": "TYPE_0_OPERATOR_CONFIGURED", "esi": "00:01:02:03:04:05:06:07:08:09",
+                                  "df_pref": "40000"},
+                "PortChannel04": {"type": "TYPE_0_OPERATOR_CONFIGURED", "esi": "AUTO"},
+            },
+        }
+        self.assertTrue(*self.run_case('zebra/zebra.conf.j2', 'zebra_frr_evpn_es.conf', extra_data=extra_data))
+
     def test_bgpd_frr_bmp(self):
         extra_data = {"FEATURE": {"frr_bmp": {"state": "enabled"}}}
         self.assertTrue(*self.run_case('bgpd/bgpd.conf.j2', 'bgpd_frr_bmp.conf', extra_data=extra_data))

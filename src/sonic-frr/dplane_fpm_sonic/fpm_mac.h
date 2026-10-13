@@ -2,6 +2,7 @@
 /*
  * The FPM MAC (AF_BRIDGE neighbour) messages exchanged with fpmsyncd: decoding
  * the local MACs SONiC sends, encoding the remote MACs and MAC pins FRR sends.
+ * Also the encoding of the EVPN FDB nexthops FRR sends.
  *
  * Kept free of zebra state so both directions can be unit tested on their own,
  * and so the decode runs on the FPM thread while the caller applies the result
@@ -28,6 +29,7 @@ struct fpm_hw_mac {
 	int ifindex;		/* bridge port the hardware learnt the MAC on */
 	uint8_t mac[ETH_ALEN];
 	uint16_t vid;		/* VLAN on that port, 0 when untagged */
+	uint32_t generation;	/* fpmsyncd session that sent it (nlmsg_seq) */
 	bool del;		/* aged out, or no longer on the port */
 	bool sticky;		/* static MAC: EVPN sticky, it may not move */
 	bool set_static;	/* zebra wrote the entry static; its writes only */
@@ -52,6 +54,43 @@ struct fpm_hw_mac {
  * the entry does not age.
  */
 extern bool fpm_mac_decode(const struct nlmsghdr *hdr, struct fpm_hw_mac *out);
+
+/*
+ * A MAC is stale when the FPM learnt it and the replay that just ended did not
+ * refresh it. Every message fpmsyncd sends carries the current generation, not
+ * only the replayed ones, so a refresh arriving while the sweep is held saves
+ * the MAC by stamping it. Anything zebra learnt by other means is not ours to
+ * remove.
+ */
+extern bool fpm_mac_is_stale(bool fpm_learned, uint32_t mac_generation,
+			     uint32_t sweep_generation);
+
+/* An Ethernet Segment cannot have more VTEPs than this; matches zebra's own
+ * ES_VTEP_MAX_CNT, repeated here to keep this module free of zebra headers. */
+#define FPM_FDB_NH_MAX_MEMBERS 10
+
+/*
+ * One EVPN FDB nexthop: either a single remote VTEP (family AF_INET/AF_INET6
+ * with addr set) or a group naming other FDB nexthop ids (family AF_UNSPEC with
+ * members set). A delete carries neither.
+ */
+struct fpm_fdb_nh {
+	uint32_t id;
+	uint8_t family;
+	uint8_t addr[16];
+	uint32_t member_cnt;
+	const uint32_t *members;
+	bool del;
+};
+
+/*
+ * Encode into buf the message zebra would have given the kernel, so the
+ * receiver decodes over FPM exactly what it decodes from the kernel today.
+ * Returns the message length, or 0 if it does not fit or is not a usable
+ * nexthop.
+ */
+extern size_t fpm_fdb_nh_encode(const struct fpm_fdb_nh *nh, void *buf,
+				size_t buflen);
 
 struct fpm_remote_mac {
 	int ifindex;		/* VXLAN device, or the access port of a local ES */

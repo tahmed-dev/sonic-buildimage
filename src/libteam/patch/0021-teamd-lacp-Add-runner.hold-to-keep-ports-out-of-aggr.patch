@@ -1,0 +1,161 @@
+From 3893ce71e9c2b5b072a00f4d057c7dcd90536e72 Mon Sep 17 00:00:00 2001
+From: Tamer Ahmed <tamerahmed@microsoft.com>
+Date: Tue, 22 Sep 2026 16:20:03 -0700
+Subject: [PATCH] teamd: lacp: Add runner.hold to keep ports out of aggregation
+
+While runner.hold is set, no port is selected into an aggregator.
+teamd keeps exchanging LACPDUs on every port but advertises
+Synchronization off, so the partner keeps each link out of
+collecting/distributing, and the team carrier stays down.
+Clearing the hold selects the ports again and sends an LACPDU
+right away instead of waiting for the next periodic one.
+
+The hold is read from "runner.hold" in the config, so a team can
+start held, and it can be changed at runtime:
+
+  teamdctl <team> state item set runner.hold false
+
+SONiC uses this for the EVPN multihoming startup delay: after a
+cold start, a switch keeps its Ethernet Segment links out of the
+host bond until the delay expires, so hosts do not send traffic to
+it before it can forward.
+
+Signed-off-by: Tamer Ahmed <tamerahmed@microsoft.com>
+---
+ teamd/teamd_runner_lacp.c | 85 +++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 85 insertions(+)
+
+diff --git a/teamd/teamd_runner_lacp.c b/teamd/teamd_runner_lacp.c
+index 62fd4d6..4c72f15 100644
+--- a/teamd/teamd_runner_lacp.c
++++ b/teamd/teamd_runner_lacp.c
+@@ -211,6 +211,8 @@ struct lacp {
+ #define		LACP_CFG_DFLT_ENABLE_RETRY_COUNT true
+ 		uint8_t retry_count;
+ #define		LACP_CFG_DFLT_RETRY_COUNT 3
++		bool hold;
++#define		LACP_CFG_DFLT_HOLD false
+ 	} cfg;
+ 	struct {
+ 		bool carrier_up;
+@@ -590,6 +592,11 @@ static int lacp_load_config(struct teamd_context *ctx, struct lacp *lacp)
+ 		lacp->cfg.retry_count = tmp;
+ 	}
+ 	teamd_log_dbg(ctx, "Using retry_count \"%d\".", lacp->cfg.retry_count);
++
++	err = teamd_config_bool_get(ctx, &lacp->cfg.hold, "$.runner.hold");
++	if (err)
++		lacp->cfg.hold = LACP_CFG_DFLT_HOLD;
++	teamd_log_dbg(ctx, "Using hold \"%d\".", lacp->cfg.hold);
+ 	return 0;
+ }
+ 
+@@ -606,6 +613,8 @@ static bool lacp_port_loopback_free(struct lacp_port *lacp_port)
+ 
+ static bool lacp_port_selectable_state(struct lacp_port *lacp_port)
+ {
++	if (lacp_port->lacp->cfg.hold)
++		return false;
+ 	if (lacp_port->state == PORT_STATE_CURRENT ||
+ 	    lacp_port->state == PORT_STATE_FALLBACK)
+ 		return true;
+@@ -614,6 +623,8 @@ static bool lacp_port_selectable_state(struct lacp_port *lacp_port)
+ 
+ static bool lacp_port_unselectable_state(struct lacp_port *lacp_port)
+ {
++	if (lacp_port->lacp->cfg.hold)
++		return true;
+ 	if (lacp_port->state == PORT_STATE_CURRENT ||
+ 	    lacp_port->state == PORT_STATE_EXPIRED ||
+ 	    lacp_port->state == PORT_STATE_FALLBACK)
+@@ -2380,6 +2391,74 @@ static int lacp_state_retry_count_set(struct teamd_context *ctx,
+ 	return 0;
+ }
+ 
++static int lacp_state_hold_get(struct teamd_context *ctx,
++			       struct team_state_gsc *gsc,
++			       void *priv)
++{
++	struct lacp *lacp = priv;
++
++	gsc->data.bool_val = lacp->cfg.hold;
++	return 0;
++}
++
++struct lacp_state_hold_info {
++	struct teamd_workq workq;
++	struct lacp *lacp;
++	bool hold;
++};
++
++static int lacp_state_hold_work(struct teamd_context *ctx,
++				struct teamd_workq *workq)
++{
++	struct lacp_state_hold_info *info;
++	struct lacp *lacp;
++	struct teamd_port *tdport;
++	bool hold;
++	int err;
++
++	info = get_container(workq, struct lacp_state_hold_info, workq);
++	lacp = info->lacp;
++	hold = info->hold;
++	free(info);
++	if (hold == lacp->cfg.hold)
++		return 0;
++	lacp->cfg.hold = hold;
++	teamd_log_info("Hold %s.", hold ? "set, keeping all ports out of aggregation" :
++					 "released");
++
++	teamd_for_each_tdport(tdport, lacp->ctx) {
++		err = lacp_port_agg_update(lacp_port_get(lacp, tdport));
++		if (err)
++			return err;
++	}
++	/* Tell the partner now rather than at the next periodic LACPDU. */
++	teamd_for_each_tdport(tdport, lacp->ctx) {
++		struct lacp_port *lacp_port = lacp_port_get(lacp, tdport);
++
++		if (lacp_port->state == PORT_STATE_DISABLED)
++			continue;
++		lacp_port_actor_update(lacp_port);
++		lacpdu_send(lacp_port);
++	}
++	return 0;
++}
++
++static int lacp_state_hold_set(struct teamd_context *ctx,
++			       struct team_state_gsc *gsc,
++			       void *priv)
++{
++	struct lacp_state_hold_info *info;
++
++	info = malloc(sizeof(*info));
++	if (!info)
++		return -ENOMEM;
++	teamd_workq_init_work(&info->workq, lacp_state_hold_work);
++	info->lacp = priv;
++	info->hold = gsc->data.bool_val;
++	teamd_workq_schedule_work(ctx, &info->workq);
++	return 0;
++}
++
+ static const struct teamd_state_val lacp_state_vals[] = {
+ 	{
+ 		.subpath = "active",
+@@ -2418,6 +2497,12 @@ static const struct teamd_state_val lacp_state_vals[] = {
+ 		.getter = lacp_state_retry_count_get,
+ 		.setter = lacp_state_retry_count_set,
+ 	},
++	{
++		.subpath = "hold",
++		.type = TEAMD_STATE_ITEM_TYPE_BOOL,
++		.getter = lacp_state_hold_get,
++		.setter = lacp_state_hold_set,
++	},
+ };
+ 
+ static struct lacp_port *lacp_port_gsc(struct team_state_gsc *gsc,
+-- 
+2.43.0
+

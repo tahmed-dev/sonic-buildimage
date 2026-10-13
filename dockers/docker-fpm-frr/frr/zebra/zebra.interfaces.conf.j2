@@ -8,6 +8,16 @@ exit
 !
 {%   endfor %}
 {%  endif %}
+{%  if VRF is defined %}
+{%   for vrf_name, vrf_metadata in VRF.items() %}
+{%    if vrf_metadata['vni'] is defined and vrf_metadata['vni'] != '0' %}
+vrf {{ vrf_name }}
+vni {{ vrf_metadata['vni'] }}
+exit
+!
+{%    endif %}
+{%   endfor %}
+{%  endif %}
 {% endblock vrf %}
 !
 {% block interfaces %}
@@ -38,6 +48,33 @@ interface {{ name }}
 no link-detect
 !
 {% endfor %}
+{% endif %}
+{% if EVPN_ETHERNET_SEGMENT is defined %}
+! EVPN Ethernet Segments, the same commands bgpcfgd pushes, so zebra has them before it learns a MAC
+{%  for (name, es) in EVPN_ETHERNET_SEGMENT.items() %}
+{%   set es_id = none %}
+{%   set es_sys_mac = none %}
+{%   if es.get('type') == 'TYPE_0_OPERATOR_CONFIGURED' and es.get('esi', 'AUTO') not in ('', 'AUTO') %}
+{%    set es_id = es['esi'] %}
+{%   elif es.get('type') == 'TYPE_3_MAC_BASED' and PORTCHANNEL is defined and PORTCHANNEL.get(name, {}).get('system_mac') %}
+{%    set port_id = name.lstrip('ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz').replace('_', '') %}
+{%    if port_id.isdigit() %}
+{%     set es_id = port_id %}
+{%     set es_sys_mac = PORTCHANNEL[name]['system_mac'] %}
+{%    endif %}
+{%   endif %}
+{%   if es_id %}
+interface {{ name }}
+evpn mh es-id {{ es_id }}
+{%    if es_sys_mac %}
+evpn mh es-sys-mac {{ es_sys_mac }}
+{%    endif %}
+{%    if es.get('df_pref') %}
+evpn mh es-df-pref {{ es['df_pref'] }}
+{%    endif %}
+!
+{%   endif %}
+{%  endfor %}
 {% endif %}
 {% endblock interfaces %}
 !

@@ -1,0 +1,61 @@
+From: Tamer Ahmed <tamerahmed@microsoft.com>
+Date: Mon, 10 Aug 2026 18:20:00 +0000
+Subject: [PATCH] zebra: track the FPM generation on locally learned MACs
+
+fpmsyncd replays every local MAC after an FPM connect, stamping each with a
+generation carried in nlmsg_seq, then sends RTM_FPM_MAC_REPLAY_END. Without
+per-MAC generation state zebra cannot tell which of its FPM-learned MACs
+survived the reconnect, so entries that disappeared while the channel was
+down keep being advertised.
+
+Add a flag marking a MAC as FPM-learned and a field holding the generation it
+was last refreshed in, so the end-of-replay handler can delete the entries
+left behind by a previous session.
+
+An Ethernet Segment peer's route rebuilds the flags of a MAC, so keep the
+FPM mark through it; otherwise a MAC the peer also advertises escapes the
+sweep.
+
+Signed-off-by: Tamer Ahmed <tamerahmed@microsoft.com>
+---
+diff --git a/zebra/zebra_evpn_mac.c b/zebra/zebra_evpn_mac.c
+index 8c7ab9d5be..59ba8e283b 100644
+--- a/zebra/zebra_evpn_mac.c
++++ b/zebra/zebra_evpn_mac.c
+@@ -1823,6 +1823,11 @@ struct zebra_mac *zebra_evpn_proc_sync_mac_update(struct zebra_evpn *zevpn,
+ 		else
+ 			SET_FLAG(new_flags, ZEBRA_MAC_LOCAL_INACTIVE);
+ 
++		/* A peer route does not change whether the FPM learnt the MAC. */
++		if (CHECK_FLAG(old_flags, ZEBRA_MAC_LOCAL))
++			SET_FLAG(new_flags,
++				 CHECK_FLAG(old_flags, ZEBRA_MAC_FPM_LEARNED));
++
+ 		if (ipa_len) {
+ 			/* if mac-ip route do NOT update the peer flags
+ 			 * i.e. retain only flags as is
+diff --git a/zebra/zebra_evpn_mac.h b/zebra/zebra_evpn_mac.h
+index 93354613a6..6348fb9512 100644
+--- a/zebra/zebra_evpn_mac.h
++++ b/zebra/zebra_evpn_mac.h
+@@ -78,6 +78,8 @@ struct zebra_mac {
+ #define ZEBRA_MAC_LOCAL_INACTIVE 0x800
+ /* The MAC entry was created because of advertise_svi_mac */
+ #define ZEBRA_MAC_SVI 0x1000
++/* The MAC was learned over the FPM channel rather than from the kernel. */
++#define ZEBRA_MAC_FPM_LEARNED 0x2000
+ 
+ #define ZEBRA_MAC_ALL_LOCAL_FLAGS (ZEBRA_MAC_LOCAL | ZEBRA_MAC_LOCAL_INACTIVE)
+ #define ZEBRA_MAC_ALL_PEER_FLAGS                                               \
+@@ -141,6 +143,11 @@ struct zebra_mac {
+ 	 */
+ 	uint32_t sync_neigh_cnt;
+ 
++	/* Generation this MAC was last refreshed in; only meaningful when
++	 * ZEBRA_MAC_FPM_LEARNED is set. Swept at end of replay.
++	 */
++	uint32_t fpm_generation;
++
+ 	time_t uptime;
+ 
+ 	/*

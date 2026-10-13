@@ -1,0 +1,79 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Tamer Ahmed <tamerahmed@microsoft.com>
+Date: Fri, 26 Jun 2026 17:38:00 +0000
+Subject: [PATCH] SONiC-ONLY: build SONiC FRR Redis interface
+
+Build the SONiC FRR Redis interface as a standalone zebra dataplane
+module. The module publishes EVPN-MH dataplane state directly to APP_DB
+and resolves Redis DB configuration through swss-common.
+
+Signed-off-by: Tamer Ahmed <tamerahmed@microsoft.com>
+---
+diff --git a/debian/control b/debian/control
+index b30ac15e3d..19b4d04d70 100644
+--- a/debian/control
++++ b/debian/control
+@@ -40,7 +40,9 @@ Build-Depends: bison,
+ 	       protobuf-compiler-grpc (>=1.16.1) <pkg.frr.grpc>,
+                libprotobuf-dev (>=3.6.1) <pkg.frr.grpc>,
+                libgoogle-perftools-dev <pkg.frr.tcmalloc>,
+-               libcunit1-dev <!nocheck>
++               libcunit1-dev <!nocheck>,
++               libhiredis-dev,
++               libswsscommon-dev
+ Standards-Version: 4.5.0.3
+ Homepage: https://www.frrouting.org/
+ Vcs-Browser: https://github.com/FRRouting/frr/tree/debian/master
+diff --git a/debian/frr.install b/debian/frr.install
+index 375f0dadd7..97bd5723d2 100644
+--- a/debian/frr.install
++++ b/debian/frr.install
+@@ -12,6 +12,7 @@ usr/lib/*/frr/libmgmt_be_nb.*
+ usr/lib/*/frr/modules/bgpd_bmp.so
+ usr/lib/*/frr/modules/dplane_fpm_nl.so
+ usr/lib/*/frr/modules/dplane_fpm_sonic.so
++usr/lib/*/frr/modules/sonic_frr_redis_interface.so
+ usr/lib/*/frr/modules/zebra_cumulus_mlag.so
+ usr/lib/*/frr/modules/zebra_fpm.so
+ usr/lib/*/frr/modules/pathd_pcep.so
+diff --git a/tests/zebra/subdir.am b/tests/zebra/subdir.am
+index ca788cc7e6..8909fcbb1e 100644
+--- a/tests/zebra/subdir.am
++++ b/tests/zebra/subdir.am
+@@ -15,6 +15,19 @@ EXTRA_DIST += \
+ 	tests/zebra/fpm_mac_test.py \
+ 	# end
+ 
++if ZEBRA
++check_PROGRAMS += tests/zebra/sonic_frr_redis_interface_test
++endif
++tests_zebra_sonic_frr_redis_interface_test_CFLAGS = $(TESTS_CFLAGS) \
++	-Wno-unused-function -Wno-unused-variable
++tests_zebra_sonic_frr_redis_interface_test_CPPFLAGS = $(TESTS_CPPFLAGS) \
++	-DSONIC_FRR_REDIS_FRR_TEST
++tests_zebra_sonic_frr_redis_interface_test_LDADD = -lcunit
++tests_zebra_sonic_frr_redis_interface_test_SOURCES = tests/zebra/sonic_frr_redis_interface_test.c
++EXTRA_DIST += \
++	tests/zebra/sonic_frr_redis_interface_test.py \
++	# end
++
+ if ZEBRA
+ check_PROGRAMS += tests/zebra/test_lm_plugin
+ endif
+diff --git a/zebra/subdir.am b/zebra/subdir.am
+index d2dbe6114e..3d2ad89eb6 100644
+--- a/zebra/subdir.am
++++ b/zebra/subdir.am
+@@ -252,6 +252,12 @@ zebra_dplane_fpm_sonic_la_SOURCES = zebra/dplane_fpm_sonic.c zebra/fpm_mac.c
+ zebra_dplane_fpm_sonic_la_LDFLAGS = $(MODULE_LDFLAGS)
+ zebra_dplane_fpm_sonic_la_LIBADD  = -lnexthopgroup
+ 
++module_LTLIBRARIES += zebra/sonic_frr_redis_interface.la
++
++zebra_sonic_frr_redis_interface_la_SOURCES = zebra/sonic_frr_redis_interface.c
++zebra_sonic_frr_redis_interface_la_LDFLAGS = $(MODULE_LDFLAGS)
++zebra_sonic_frr_redis_interface_la_LIBADD  = -lhiredis -lswsscommon
++
+ if NETLINK_DEBUG
+ zebra_zebra_SOURCES += \
+ 	zebra/debug_nl.c \

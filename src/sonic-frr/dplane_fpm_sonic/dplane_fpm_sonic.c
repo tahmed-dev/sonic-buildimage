@@ -63,6 +63,7 @@
 #include "zebra/zebra_evpn_mh.h"
 #include "zebra/zebra_neigh.h"
 #include "zebra/kernel_netlink.h"
+#include "zebra/rt.h"
 #include "zebra/rt_netlink.h"
 #include "zebra/debug.h"
 #include "zebra/zebra_srv6.h"
@@ -70,6 +71,10 @@
 #include "fpm_mac.h"
 #include "lib/srv6.h"
 #include "lib/vrf.h"
+#include "bridge_port_protection.h"
+#ifdef EVPN_MH_NHG_MAX_MEMBERS
+#include "zebra/zebra_evpn_bpp.h"
+#endif
 #include <nexthopgroup/c-api/nexthopgroup_capi.h>
 
 #define SOUTHBOUND_DEFAULT_ADDR INADDR_LOOPBACK
@@ -232,7 +237,12 @@ struct fpm_nl_ctx {
 	struct event *t_ribwalk;
 	struct event *t_rmacreset;
 	struct event *t_rmacwalk;
-	struct event *t_pinwalk;	/* MAC pin replay, see fpm_pin_replay() */
+	struct event *t_macwalk;	/* remote MAC replay, see fpm_mac_send() */
+	struct event *t_pinwalk;	/* MAC pin retry, see fpm_pin_flush() */
+	struct event *t_espeers;	/* ES peers, see fpm_es_peers_flush() */
+#ifdef EVPN_MH_NHG_MAX_MEMBERS
+	struct event *t_bppreplay;
+#endif
 
 	/* Statistic counters. */
 	struct {
@@ -292,6 +302,8 @@ enum fpm_nl_events {
 	FNE_RIB_FINISHED,
 	/* RMAC walk finished. */
 	FNE_RMAC_FINISHED,
+	/* Remote MAC walk finished. */
+	FNE_MAC_FINISHED,
 };
 
 #define FPM_RECONNECT(fnc)                                                     \
@@ -314,7 +326,9 @@ static void fpm_nhg_reset(struct event *t);
 static void fpm_rib_send(struct event *t);
 static void fpm_rib_reset(struct event *t);
 static void fpm_rmac_send(struct event *t);
+static void fpm_fdb_nhg_replay(struct event *t);
 static void fpm_rmac_reset(struct event *t);
+static void fpm_mac_send(struct event *t);
 static void fpm_write(struct event *t);
 static struct interface *fpm_mac_bridge_port(int ifindex,
 					     struct interface **br_if);
@@ -658,6 +672,15 @@ static struct cmd_node fpm_node = {
  */
 static void fpm_connect(struct event *t);
 
+#ifdef EVPN_MH_NHG_MAX_MEMBERS
+/* The export-table walk belongs to zebra's main thread. */
+static void fpm_bpp_replay(struct event *t)
+{
+	(void)t;
+	zebra_evpn_bpp_replay();
+}
+#endif
+
 static void fpm_reconnect(struct fpm_nl_ctx *fnc)
 {
 	bool cleaning_p = false;
@@ -679,7 +702,12 @@ static void fpm_reconnect(struct fpm_nl_ctx *fnc)
 	event_cancel_async(zrouter.master, &fnc->t_ribwalk, NULL);
 	event_cancel_async(zrouter.master, &fnc->t_rmacreset, NULL);
 	event_cancel_async(zrouter.master, &fnc->t_rmacwalk, NULL);
+#ifdef EVPN_MH_NHG_MAX_MEMBERS
+	event_cancel_async(zrouter.master, &fnc->t_bppreplay, NULL);
+#endif
+	event_cancel_async(zrouter.master, &fnc->t_macwalk, NULL);
 	event_cancel_async(zrouter.master, &fnc->t_pinwalk, NULL);
+	event_cancel_async(zrouter.master, &fnc->t_espeers, NULL);
 
 	/*
 	 * Grab the lock to empty the streams (data plane might try to
@@ -880,22 +908,20 @@ static void fpm_pin_forget(struct fpm_pin *p)
 	atomic_fetch_sub_explicit(&mac_pin_count, 1, memory_order_relaxed);
 }
 
-/* False when the pin did not go into the output buffer: no room for it, or no
- * session. Otherwise *session is the session it went out in.
+/* Writes a message built on the main thread, which is not a dataplane context.
+ * False when it did not go into the output buffer: no room for it, or no
+ * session. Otherwise *session is the session it went out in. A message that
+ * could not be built (nl_len 0) counts as written.
  */
-static bool fpm_pin_write(struct fpm_nl_ctx *fnc, const struct fpm_mac_pin *pin,
-			  bool del, uint32_t *session)
+static bool fpm_main_write(struct fpm_nl_ctx *fnc, const void *buf,
+			   size_t nl_len, uint32_t *session)
 {
 	uint64_t obytes, obytes_peak;
-	uint8_t buf[128];
-	size_t nl_len;
-
-	nl_len = fpm_mac_pin_encode(pin, del, buf, sizeof(buf));
 
 	frr_mutex_lock_autounlock(&fnc->obuf_mutex);
 
 	/* fpm_reconnect() closes the socket under this lock, so the caller's
-	 * check may be stale; the next connect replays the pins.
+	 * check may be stale; the next connect replays what was not written.
 	 */
 	if (fnc->socket == -1 || fnc->connecting)
 		return false;
@@ -937,7 +963,21 @@ static bool fpm_pin_write(struct fpm_nl_ctx *fnc, const struct fpm_mac_pin *pin,
 	return true;
 }
 
-static void fpm_pin_flush(struct fpm_nl_ctx *fnc);
+/* False when the pin did not go into the output buffer: no room for it, or no
+ * session. Otherwise *session is the session it went out in.
+ */
+static bool fpm_pin_write(struct fpm_nl_ctx *fnc, const struct fpm_mac_pin *pin,
+			  bool del, uint32_t *session)
+{
+	uint8_t buf[128];
+	size_t nl_len;
+
+	nl_len = fpm_mac_pin_encode(pin, del, buf, sizeof(buf));
+
+	return fpm_main_write(fnc, buf, nl_len, session);
+}
+
+static bool fpm_pin_flush(struct fpm_nl_ctx *fnc);
 static bool fpm_pin_superseded(const struct fpm_pin *p);
 
 static void fpm_pin_retry(struct event *t)
@@ -959,17 +999,18 @@ static bool fpm_pin_obuf_drained(struct fpm_nl_ctx *fnc, uint32_t *session)
  * zebra now sends as remote: that write replaces the pin in SONiC. A removed
  * pin then waits on pins_draining until its delete has left the output buffer
  * in the session that wrote it, and is forgotten; fpm_reconnect() drops the
- * buffer, and fpm_pin_replay() writes the delete again. When the buffer is
+ * buffer, and fpm_pin_replay_all() writes the delete again. When the buffer is
  * full, or a delete is still in it, it tries again a second later. Without a
- * session it leaves them to fpm_pin_replay().
+ * session it leaves them to fpm_pin_replay_all(). False when the buffer filled
+ * before every pin was written.
  */
-static void fpm_pin_flush(struct fpm_nl_ctx *fnc)
+static bool fpm_pin_flush(struct fpm_nl_ctx *fnc)
 {
 	struct fpm_pin *p;
 	uint32_t session;
 
 	if (fnc == NULL || fnc->socket == -1 || fnc->connecting)
-		return;
+		return false;
 
 	while ((p = fpm_pin_work_first(&pins_unwritten))) {
 		if (fpm_pin_superseded(p)) {
@@ -980,13 +1021,13 @@ static void fpm_pin_flush(struct fpm_nl_ctx *fnc)
 		if (!fpm_pin_write(fnc, &p->pin, p->unpinned, &p->session)) {
 			event_add_timer(zrouter.master, fpm_pin_retry, fnc, 1,
 					&fnc->t_pinwalk);
-			return;
+			return false;
 		}
 		fpm_pin_work_move(p, p->unpinned ? &pins_draining : NULL);
 	}
 
 	if (fpm_pin_work_count(&pins_draining) == 0)
-		return;
+		return true;
 
 	if (fpm_pin_obuf_drained(fnc, &session)) {
 		frr_each_safe (fpm_pin_work, &pins_draining, p)
@@ -997,21 +1038,25 @@ static void fpm_pin_flush(struct fpm_nl_ctx *fnc)
 	if (fpm_pin_work_count(&pins_draining))
 		event_add_timer(zrouter.master, fpm_pin_retry, fnc, 1,
 				&fnc->t_pinwalk);
+
+	return true;
 }
 
 /*
- * Every FPM connect writes the pins again, after the router MACs: SONiC may
- * have none of them, or still hold one zebra removed while the session was
- * down, or whose delete the reconnect dropped. Writing one twice is harmless.
+ * Every FPM connect writes the pins again, inside the remote MAC replay and
+ * ahead of its end-of-replay marker: SONiC may have none of them, or still hold
+ * one zebra removed while the session was down, or whose delete the reconnect
+ * dropped, and fpmsyncd retires a pin the replay does not refresh. Writing one
+ * twice is harmless. False when the buffer filled before all were written.
  */
-static void fpm_pin_replay(struct event *t)
+static bool fpm_pin_replay_all(struct fpm_nl_ctx *fnc)
 {
 	struct fpm_pin *p;
 
 	frr_each (fpm_mac_pins, &mac_pins, p)
 		fpm_pin_work_move(p, &pins_unwritten);
 
-	fpm_pin_flush(EVENT_ARG(t));
+	return fpm_pin_flush(fnc);
 }
 
 static void fpm_pin_unpin(struct fpm_pin *p)
@@ -1022,6 +1067,154 @@ static void fpm_pin_unpin(struct fpm_pin *p)
 	p->unpinned = true;
 	fpm_pin_work_move(p, &pins_unwritten);
 	fpm_pin_flush(gfnc);
+}
+
+/*
+ * ES peers: the peers of each local Ethernet Segment with their router MAC
+ * (pure-L3 multihoming), as zebra last had them from BGP, by the name of the
+ * ES's interface, which is fpmsyncd's key. SONiC sends a host's traffic to one
+ * of them while the host's port is down. An ES left with no peers stays here,
+ * so that every connect writes its delete again in case a reconnect dropped
+ * it, until its interface has peers again. Main thread only.
+ */
+DEFINE_MTYPE_STATIC(ZEBRA, FPM_ES_PEERS, "FPM ES peers");
+
+_Static_assert(FPM_ES_PEERS_ADD == RTM_FPM_ADD_EVPN_ES_PEERS &&
+		       FPM_ES_PEERS_DEL == RTM_FPM_DEL_EVPN_ES_PEERS,
+	       "fpm_mac.h and zebra disagree on the ES peers message");
+_Static_assert(FPM_ES_PEER_ATTR == FPM_EVPN_ES_PEER &&
+		       FPM_ES_PEER_IFNAME_ATTR == FPM_EVPN_ES_PEER_IFNAME,
+	       "fpm_mac.h and zebra disagree on the ES peers attributes");
+_Static_assert(sizeof(struct fpm_es_peer) == sizeof(struct fpm_evpn_es_peer),
+	       "fpm_mac.h and zebra disagree on the ES peer");
+_Static_assert(FPM_ES_PEERS_MAX == ES_VTEP_MAX_CNT &&
+		       FPM_ES_IFNAMSIZ == IFNAMSIZ,
+	       "fpm_mac.h and zebra disagree on the ES peers limits");
+
+PREDECL_HASH(fpm_es_peers);
+
+struct fpm_es_peers_entry {
+	struct fpm_es_peers_item item;
+	char ifname[IFNAMSIZ];
+	ifindex_t ifindex;
+	uint32_t cnt;
+	struct fpm_es_peer peers[FPM_ES_PEERS_MAX];
+	bool unwritten;	/* not written in this session */
+};
+
+static int fpm_es_peers_cmp(const struct fpm_es_peers_entry *a,
+			    const struct fpm_es_peers_entry *b)
+{
+	return strcmp(a->ifname, b->ifname);
+}
+
+static uint32_t fpm_es_peers_hash(const struct fpm_es_peers_entry *e)
+{
+	return string_hash_make(e->ifname);
+}
+
+DECLARE_HASH(fpm_es_peers, struct fpm_es_peers_entry, item, fpm_es_peers_cmp,
+	     fpm_es_peers_hash);
+
+static struct fpm_es_peers_head es_peers = INIT_HASH(es_peers);
+
+static void fpm_es_peers_retry(struct event *t);
+
+/*
+ * Writes the ES peers not yet written in this session. When the buffer is full
+ * it tries again a second later. Without a session it leaves them to
+ * fpm_es_peers_replay().
+ */
+static void fpm_es_peers_flush(struct fpm_nl_ctx *fnc)
+{
+	struct fpm_es_peers_entry *e;
+	uint8_t buf[512];
+	uint32_t session;
+	size_t nl_len;
+
+	if (fnc == NULL || fnc->socket == -1 || fnc->connecting)
+		return;
+
+	frr_each (fpm_es_peers, &es_peers, e) {
+		if (!e->unwritten)
+			continue;
+
+		nl_len = fpm_es_peers_encode(e->ifindex, e->ifname, e->peers,
+					     e->cnt, buf, sizeof(buf));
+		if (!fpm_main_write(fnc, buf, nl_len, &session)) {
+			event_add_timer(zrouter.master, fpm_es_peers_retry, fnc,
+					1, &fnc->t_espeers);
+			return;
+		}
+		e->unwritten = false;
+	}
+}
+
+static void fpm_es_peers_retry(struct event *t)
+{
+	fpm_es_peers_flush(EVENT_ARG(t));
+}
+
+/* Every FPM connect writes them all again: SONiC may have none of them. */
+static void fpm_es_peers_replay(struct event *t)
+{
+	struct fpm_es_peers_entry *e;
+
+	frr_each (fpm_es_peers, &es_peers, e)
+		e->unwritten = true;
+
+	fpm_es_peers_flush(EVENT_ARG(t));
+}
+
+/* zebra's peers of a local ES changed, or the ES stops being local. */
+static int fpm_es_peers_update(struct zebra_evpn_es *es)
+{
+	struct interface *ifp = es->zif ? es->zif->ifp : NULL;
+	struct fpm_es_peers_entry key = {};
+	struct fpm_es_peers_entry *e;
+	uint32_t i;
+
+	if (ifp == NULL)
+		return 0;
+
+	strlcpy(key.ifname, ifp->name, sizeof(key.ifname));
+	e = fpm_es_peers_find(&es_peers, &key);
+	if (e == NULL) {
+		/* Never written, so there is nothing to delete. */
+		if (es->peer_cnt == 0)
+			return 0;
+
+		e = XCALLOC(MTYPE_FPM_ES_PEERS, sizeof(*e));
+		strlcpy(e->ifname, ifp->name, sizeof(e->ifname));
+		fpm_es_peers_add(&es_peers, e);
+	}
+
+	e->ifindex = ifp->ifindex;
+	e->cnt = MIN(es->peer_cnt, (uint32_t)FPM_ES_PEERS_MAX);
+	memset(e->peers, 0, sizeof(e->peers));
+	for (i = 0; i < e->cnt; i++) {
+		const struct zebra_evpn_es_peer *zp = &es->peers[i];
+		struct fpm_es_peer *p = &e->peers[i];
+
+		memcpy(p->rmac, zp->rmac.octet, ETH_ALEN);
+		if (IS_IPADDR_V4(&zp->vtep_ip)) {
+			p->family = AF_INET;
+			memcpy(p->addr, &zp->vtep_ip.ipaddr_v4,
+			       IPV4_MAX_BYTELEN);
+		} else {
+			p->family = AF_INET6;
+			memcpy(p->addr, &zp->vtep_ip.ipaddr_v6,
+			       IPV6_MAX_BYTELEN);
+		}
+	}
+	e->unwritten = true;
+
+	if (IS_ZEBRA_DEBUG_FPM)
+		zlog_debug("%s: ES %s on %s: %u peers", __func__, es->esi_str,
+			   e->ifname, e->cnt);
+
+	fpm_es_peers_flush(gfnc);
+	return 0;
 }
 
 static struct zebra_mac *fpm_zebra_mac_lookup(struct interface *ifp,
@@ -1085,7 +1278,9 @@ static bool fpm_pin_superseded(const struct fpm_pin *p)
  * hardware and BGP to BGP only: zebra keeps it local-inactive and keeps its
  * kernel entry. Otherwise no owner is left and the kernel entry is removed, or
  * on a VLAN with no L2VNI gives way to the pin it was written over. On an L2VNI
- * zebra holds the MAC, pin included, so no pin is put back.
+ * zebra holds the MAC, pin included, so no pin is put back. The pins may not
+ * have zebra's latest writes yet; fpm_pin_reconcile() checks the result once
+ * they have.
  */
 static void fpm_hw_mac_lost(struct interface *ifp, struct interface *br_if,
 			    vlanid_t vid, struct ethaddr *mac)
@@ -1093,25 +1288,50 @@ static void fpm_hw_mac_lost(struct interface *ifp, struct interface *br_if,
 	struct interface *pin_br_if = NULL;
 	struct interface *pin_ifp = NULL;
 	struct zebra_evpn *zevpn;
+	struct zebra_mac *zmac = NULL;
 	struct fpm_pin *p = NULL;
 
 	zebra_vxlan_local_mac_del(ifp, br_if, mac, vid);
 
 	zevpn = zebra_evpn_map_vlan(ifp, br_if, vid);
-	if (zevpn && fpm_mac_bgp_owned(zebra_evpn_mac_lookup(zevpn, mac)))
+	if (zevpn)
+		zmac = zebra_evpn_mac_lookup(zevpn, mac);
+	if (zevpn && fpm_mac_bgp_owned(zmac)) {
+		UNSET_FLAG(zmac->flags, ZEBRA_MAC_FPM_LEARNED);
 		return;
+	}
 
 	if (!zevpn)
 		p = fpm_pin_find(vid, mac->octet);
 	if (p && !p->unpinned)
 		pin_ifp = fpm_mac_bridge_port(p->pin.ifindex, &pin_br_if);
 	if (pin_ifp) {
-		dplane_local_mac_add(pin_ifp, pin_br_if, vid, mac, false, true,
-				     false);
+		dplane_local_mac_learnt(pin_ifp, pin_br_if, vid, mac, false,
+					true);
 		return;
 	}
 
-	dplane_local_mac_del(ifp, br_if, vid, mac);
+	dplane_local_mac_learnt_del(ifp, br_if, vid, mac);
+}
+
+/* Same lookup as zebra_evpn_mac_get_access_info(), which zebra keeps static. */
+static struct interface *fpm_mac_access_port(struct zebra_mac *zmac,
+					     vlanid_t *vid)
+{
+	struct zebra_vxlan_vni *vni = NULL;
+
+	if (!zmac->es) {
+		*vid = zmac->fwd_info.local.vid;
+		return if_lookup_by_index_per_nsid(zmac->fwd_info.local.ns_id,
+						   zmac->fwd_info.local.ifindex);
+	}
+
+	if (zmac->zevpn->vxlan_if)
+		vni = zebra_vxlan_if_vni_find(zmac->zevpn->vxlan_if->info,
+					      zmac->zevpn->vni);
+	*vid = vni ? vni->access_vlan : 0;
+
+	return zmac->es->zif ? zmac->es->zif->ifp : NULL;
 }
 
 static struct interface *fpm_mac_bridge_port(int ifindex,
@@ -1144,8 +1364,8 @@ static struct interface *fpm_mac_bridge_port(int ifindex,
  * learnt, which the kernel needs to complete ARP/ND to the host, then give it
  * to zebra as a local MAC. In mac-ext-learn mode zebra writes only
  * local-inactive entries, so the active one is written here, also after a move
- * between ports. It is queued ahead of any write zebra makes for the MAC, so
- * zebra's lands last.
+ * between ports, marked as this module's (dplane_local_mac_learnt()). It is
+ * queued ahead of any write zebra makes for the MAC, so zebra's lands last.
  *
  * Not while the port is down: zebra skips such kernel learns in mac-ext-learn
  * mode, and in fpm mode the learns come from here, be it one fpmsyncd reported
@@ -1157,22 +1377,33 @@ static struct interface *fpm_mac_bridge_port(int ifindex,
 static void fpm_hw_mac_learnt(struct interface *ifp, struct interface *br_if,
 			      struct fpm_hw_mac_entry *e)
 {
+	const struct fpm_hw_mac *hm = &e->hm;
+	struct zebra_mac *zmac;
 	struct ethaddr mac;
 
-	memcpy(mac.octet, e->hm.mac, ETH_ALEN);
+	memcpy(mac.octet, hm->mac, ETH_ALEN);
 
 	e->held = !if_is_operative(ifp);
 	if (e->held) {
 		if (IS_ZEBRA_DEBUG_FPM)
 			zlog_debug("%s: %s is down, not learning %pEA vlan %u",
-				   __func__, ifp->name, &mac, e->hm.vid);
+				   __func__, ifp->name, &mac, hm->vid);
 		return;
 	}
 
-	dplane_local_mac_add(ifp, br_if, e->hm.vid, &mac, e->hm.sticky, 0, 0);
+	dplane_local_mac_learnt(ifp, br_if, hm->vid, &mac, hm->sticky, false);
 
-	zebra_vxlan_local_mac_add_update(ifp, br_if, &mac, e->hm.vid,
-					 e->hm.sticky, false, false);
+	zebra_vxlan_local_mac_add_update(ifp, br_if, &mac, hm->vid, hm->sticky,
+					 false, false);
+
+	/* Record which replay refreshed this MAC so fpm_hw_mac_replay_end()
+	 * can tell it apart from one left over by a previous session.
+	 */
+	zmac = fpm_zebra_mac_lookup(ifp, br_if, hm->vid, &mac);
+	if (zmac) {
+		SET_FLAG(zmac->flags, ZEBRA_MAC_FPM_LEARNED);
+		zmac->fpm_generation = hm->generation;
+	}
 }
 
 /*
@@ -1207,20 +1438,81 @@ done:
 }
 
 /*
- * zebra wrote or removed a local MAC. A static write is a pin. This module
- * never removes a pinned entry itself, fpm_hw_mac_lost() restores it instead,
- * so a removal on the pinned port is zebra's. On a VLAN with an L2VNI zebra
- * also ends a pin with a plain write, once the segment peer no longer has the
- * MAC; the plain write fpm_hw_mac_learnt() makes leaves zebra's MAC static.
+ * This module put the static entry back, or removed the entry, of a MAC the
+ * hardware lost on a VLAN with no L2VNI, from the pins as they stood. zebra's
+ * writes reach the pins only once the dataplane has made them, so one queued
+ * before may have pinned or unpinned the MAC since; all of them have by now.
+ * Write the entry the pins call for, a static one on the pin's port or none,
+ * unless the hardware has the MAC again: its own write follows. A write made
+ * here is checked the same way.
+ */
+static void fpm_pin_reconcile(const struct fpm_hw_mac *written)
+{
+	struct interface *pin_br_if = NULL;
+	struct interface *br_if = NULL;
+	struct interface *pin_ifp;
+	struct interface *ifp;
+	struct ethaddr mac;
+	struct fpm_pin *p;
+
+	/* A plain entry is for a MAC the hardware has. */
+	if (!written->del && !written->set_static)
+		return;
+
+	if (fpm_hw_mac_lookup(written->vid, written->mac))
+		return;
+
+	/* On an L2VNI zebra holds the MAC, pin included. */
+	ifp = fpm_mac_bridge_port(written->ifindex, &br_if);
+	if (!ifp || zebra_evpn_map_vlan(ifp, br_if, written->vid))
+		return;
+
+	memcpy(mac.octet, written->mac, ETH_ALEN);
+	p = fpm_pin_find(written->vid, written->mac);
+	if (p && !p->unpinned) {
+		if (!written->del && written->ifindex == p->pin.ifindex)
+			return;
+
+		pin_ifp = fpm_mac_bridge_port(p->pin.ifindex, &pin_br_if);
+		if (!pin_ifp)
+			return;
+
+		if (IS_ZEBRA_DEBUG_FPM)
+			zlog_debug("%s: zebra pinned %pEA vlan %u on %s meanwhile",
+				   __func__, &mac, written->vid, pin_ifp->name);
+		dplane_local_mac_learnt(pin_ifp, pin_br_if, written->vid, &mac,
+					false, true);
+		return;
+	}
+
+	if (written->del)
+		return;
+
+	if (IS_ZEBRA_DEBUG_FPM)
+		zlog_debug("%s: zebra unpinned %pEA vlan %u meanwhile",
+			   __func__, &mac, written->vid);
+	dplane_local_mac_learnt_del(ifp, br_if, written->vid, &mac);
+}
+
+/*
+ * zebra or this module wrote or removed a local MAC. A static write of zebra's
+ * is a pin, and a plain one, or a removal on the pinned port, ends it: zebra
+ * writes a plain entry when the MAC stops being static, also as it removes the
+ * L2VNI, and on a VLAN with no L2VNI when the host is learnt locally. This
+ * module's own writes (DPLANE_MAC_LEARNT) neither pin nor unpin;
+ * fpm_pin_reconcile() checks them against the pins.
  */
 static void fpm_pin_recheck(const struct fpm_hw_mac *written)
 {
 	struct interface *br_if = NULL;
-	struct zebra_evpn *zevpn;
 	struct interface *ifp;
-	struct ethaddr mac;
 	struct fpm_pin *p;
 	bool pinned;
+
+	if (written->learnt) {
+		fpm_pin_reconcile(written);
+		return;
+	}
 
 	p = fpm_pin_find(written->vid, written->mac);
 	pinned = p && !p->unpinned;
@@ -1232,20 +1524,12 @@ static void fpm_pin_recheck(const struct fpm_hw_mac *written)
 	}
 
 	if (!written->set_static) {
-		if (!pinned)
-			return;
-
-		ifp = fpm_mac_bridge_port(written->ifindex, &br_if);
-		zevpn = ifp ? zebra_evpn_map_vlan(ifp, br_if, written->vid)
-			    : NULL;
-		memcpy(mac.octet, written->mac, ETH_ALEN);
-		if (zevpn &&
-		    !fpm_mac_bgp_owned(zebra_evpn_mac_lookup(zevpn, &mac)))
+		if (pinned)
 			fpm_pin_unpin(p);
 		return;
 	}
 
-	/* Already pinned there, as when fpm_hw_mac_lost() restored it. */
+	/* Already pinned there. */
 	if (pinned && p->pin.ifindex == written->ifindex)
 		return;
 
@@ -1497,6 +1781,7 @@ static int fpm_dplane_mac_read(struct zebra_evpn *zevpn)
  */
 static void fpm_kernel_mac_write(const struct zebra_dplane_ctx *ctx)
 {
+	uint32_t flags = dplane_ctx_mac_get_update_flags(ctx);
 	struct fpm_hw_mac *written;
 
 	written = XCALLOC(MTYPE_FPM_MAC_EVENT, sizeof(*written));
@@ -1504,8 +1789,8 @@ static void fpm_kernel_mac_write(const struct zebra_dplane_ctx *ctx)
 	written->vid = dplane_ctx_mac_get_vlan(ctx);
 	memcpy(written->mac, dplane_ctx_mac_get_addr(ctx)->octet, ETH_ALEN);
 	written->del = dplane_ctx_get_op(ctx) == DPLANE_OP_MAC_DELETE;
-	written->set_static = CHECK_FLAG(dplane_ctx_mac_get_update_flags(ctx),
-					 DPLANE_MAC_SET_STATIC);
+	written->set_static = CHECK_FLAG(flags, DPLANE_MAC_SET_STATIC);
+	written->learnt = CHECK_FLAG(flags, DPLANE_MAC_LEARNT);
 
 	event_add_event(zrouter.master, fpm_hw_mac_recheck, written, 0, NULL);
 }
@@ -1529,6 +1814,148 @@ static void fpm_read_hw_mac(struct nlmsghdr *hdr)
 	*hm = decoded;
 
 	event_add_event(zrouter.master, fpm_apply_hw_mac, hm, 0, NULL);
+}
+
+struct fpm_mac_sweep_arg {
+	uint32_t generation;
+	unsigned int removed;
+};
+
+static void fpm_sweep_evpn_macs(struct hash_bucket *bucket, void *arg)
+{
+	struct fpm_mac_sweep_arg *fsa = arg;
+	struct zebra_mac *zmac = bucket->data;
+	struct interface *ifp;
+	struct zebra_if *zif;
+	struct ethaddr mac;
+	vlanid_t vid;
+
+	if (!fpm_mac_is_stale(CHECK_FLAG(zmac->flags, ZEBRA_MAC_FPM_LEARNED),
+			      zmac->fpm_generation, fsa->generation))
+		return;
+
+	/* No longer a local MAC, so not the ASIC's to take away. */
+	if (!CHECK_FLAG(zmac->flags, ZEBRA_MAC_LOCAL)) {
+		UNSET_FLAG(zmac->flags, ZEBRA_MAC_FPM_LEARNED);
+		return;
+	}
+
+	if (IS_ZEBRA_DEBUG_FPM)
+		zlog_debug("%s: removing stale FPM MAC %pEA generation %u (current %u)",
+			   __func__, &zmac->macaddr, zmac->fpm_generation,
+			   fsa->generation);
+	fsa->removed++;
+
+	/* Leaving fpm mode: the kernel path takes the MACs and entries over. */
+	if (fsa->generation == 0) {
+		zebra_evpn_mac_del(zmac->zevpn, zmac);
+		return;
+	}
+
+	/* Not replayed, so the ASIC no longer has it. */
+	mac = zmac->macaddr;
+	ifp = fpm_mac_access_port(zmac, &vid);
+	zif = ifp ? ifp->info : NULL;
+	if (zif && zif->brslave_info.br_if)
+		fpm_hw_mac_lost(ifp, zif->brslave_info.br_if, vid, &mac);
+	else
+		zebra_evpn_del_local_mac(zmac->zevpn, zmac, false);
+}
+
+static void fpm_sweep_evpn_table(struct hash_bucket *bucket, void *arg)
+{
+	struct zebra_evpn *zevpn = bucket->data;
+
+	if (zevpn->mac_table)
+		hash_iterate(zevpn->mac_table, fpm_sweep_evpn_macs, arg);
+}
+
+/*
+ * zebra's sweep takes the MACs it holds as learnt here; this takes the rest,
+ * such as those on a VLAN with no L2VNI. Generation 0 only forgets them.
+ */
+static unsigned int fpm_hw_macs_sweep(uint32_t generation)
+{
+	struct interface *br_if = NULL;
+	struct fpm_hw_mac hm;
+	struct fpm_hw_mac_entry *e;
+	unsigned int removed = 0;
+	struct interface *ifp;
+	struct zebra_mac *zmac;
+	struct ethaddr mac;
+
+	frr_each_safe (fpm_hw_macs, &hw_macs, e) {
+		if (!fpm_mac_is_stale(true, e->hm.generation, generation))
+			continue;
+
+		/* Out of the table first: the kernel entry removal below comes
+		 * back through fpm_kernel_mac_write(), which would otherwise give
+		 * the MAC straight back to zebra.
+		 */
+		hm = e->hm;
+		fpm_hw_macs_del(&hw_macs, e);
+		XFREE(MTYPE_FPM_HW_MAC, e);
+
+		if (generation == 0)
+			continue;
+
+		ifp = fpm_mac_bridge_port(hm.ifindex, &br_if);
+		if (!ifp)
+			continue;
+
+		memcpy(mac.octet, hm.mac, ETH_ALEN);
+		zmac = fpm_zebra_mac_lookup(ifp, br_if, hm.vid, &mac);
+		if (zmac && CHECK_FLAG(zmac->flags, ZEBRA_MAC_LOCAL) &&
+		    CHECK_FLAG(zmac->flags, ZEBRA_MAC_FPM_LEARNED))
+			continue;
+
+		if (IS_ZEBRA_DEBUG_FPM)
+			zlog_debug("%s: removing stale hardware MAC %pEA vlan %u on %s generation %u (current %u)",
+				   __func__, &mac, hm.vid, ifp->name,
+				   hm.generation, generation);
+		removed++;
+		fpm_hw_mac_lost(ifp, br_if, hm.vid, &mac);
+	}
+
+	return removed;
+}
+
+/*
+ * fpmsyncd to zebra: end of a local MAC replay.
+ *
+ * fpmsyncd takes a new non-zero generation each time it starts a session in
+ * fpm mode (persisted, so it never repeats), stamps it in nlmsg_seq on every
+ * local MAC it sends, and sends this marker with it once the replay is
+ * complete. A MAC still carrying an older generation was not replayed, so it no
+ * longer exists. Generation 0 is never a replay: fpmsyncd sends it when it
+ * leaves fpm mode, and as no MAC carries it, every FPM-learnt MAC goes.
+ *
+ * Runs on zebra's main thread after the MACs queued ahead of it, because the
+ * event queue is FIFO: every MAC replayed in this session has already been
+ * stamped with the current generation by the time this runs. The marker is
+ * therefore the complete answer and the sweep needs no settling time.
+ */
+static void fpm_hw_mac_replay_end(struct event *t)
+{
+	struct fpm_mac_sweep_arg fsa = {
+		.generation = (uint32_t)EVENT_VAL(t),
+		.removed = 0,
+	};
+	struct zebra_vrf *zvrf = zebra_vrf_get_evpn();
+
+	/* Generation 0 hands local MAC learning back to the kernel. */
+	zebra_neigh_set_dplane_mac_learning(fsa.generation != 0);
+
+	/* Before the zebra sweep: its kernel entry removals come back through
+	 * fpm_kernel_mac_write() and must not find these MACs in the table.
+	 */
+	fsa.removed = fpm_hw_macs_sweep(fsa.generation);
+
+	if (zvrf && zvrf->evpn_table)
+		hash_iterate(zvrf->evpn_table, fpm_sweep_evpn_table, &fsa);
+
+	zlog_info("%s: generation %u, removed %u stale FPM MAC(s)", __func__,
+		  fsa.generation, fsa.removed);
 }
 
 /* FRR to SONiC: a remote MAC, in the encoding fpm_mac_encode() documents. */
@@ -1747,6 +2174,11 @@ static void fpm_read(struct event *t)
 			fpm_read_hw_mac(hdr);
 			break;
 		}
+		case RTM_FPM_MAC_REPLAY_END:
+			event_add_event(zrouter.master,
+					fpm_hw_mac_replay_end, NULL,
+					(int)hdr->nlmsg_seq, NULL);
+			break;
 		default:
 			if (IS_ZEBRA_DEBUG_FPM)
 				zlog_debug(
@@ -1806,6 +2238,10 @@ static void fpm_write(struct event *t)
 		 */
 		event_add_timer(zrouter.master, fpm_lsp_reset, fnc, 0,
 				 &fnc->t_lspreset);
+#ifdef EVPN_MH_NHG_MAX_MEMBERS
+		event_add_event(zrouter.master, fpm_bpp_replay, fnc, 0,
+				&fnc->t_bppreplay);
+#endif
 
 		/* Permit receiving messages now. */
 		event_add_read(fnc->fthread->master, fpm_read, fnc,
@@ -1933,6 +2369,11 @@ static void fpm_connect(struct event *t)
 	if (!fnc->connecting)
 		event_add_timer(zrouter.master, fpm_lsp_reset, fnc, 0,
 				 &fnc->t_lspreset);
+#ifdef EVPN_MH_NHG_MAX_MEMBERS
+	if (!fnc->connecting)
+		event_add_event(zrouter.master, fpm_bpp_replay, fnc, 0,
+				&fnc->t_bppreplay);
+#endif
 }
 
 static struct zebra_vrf *vrf_lookup_by_table_id(uint32_t table_id)
@@ -3483,37 +3924,14 @@ static ssize_t
 dplane_fpm_nl_send_br_port_backup_nhg(const struct zebra_dplane_ctx *ctx,
 				      uint8_t *nl_buf, size_t nl_buf_len)
 {
-	struct {
-		struct nlmsghdr n;
-		struct evpn_backup_nhg_msg e;
-		char buf[0];
-	} *req = (void *)nl_buf;
-
-	if (nl_buf_len < sizeof(*req))
-		return -1;
-
-	/*
-	 * There is currently only a backup NHG per-port, so
-	 * only send it on VLAN 0, which represents the entire port.
-	 */
+	/* The whole-port binding is emitted only on VLAN 0. */
 	if (dplane_ctx_get_br_port_vlan_id(ctx) != 0)
 		return 0;
-
-	memset(req, 0, sizeof(*req));
-
-	req->n.nlmsg_len = NLMSG_LENGTH(sizeof(struct evpn_backup_nhg_msg));
-	req->n.nlmsg_flags = NLM_F_CREATE | NLM_F_REQUEST;
-
-	req->e.ebnm_ifindex = dplane_ctx_get_ifindex(ctx);
-	req->e.ebnm_backup_nhg_id = dplane_ctx_get_br_port_backup_nhg_id(ctx);
-
-	if (req->e.ebnm_backup_nhg_id > 0) {
-		req->n.nlmsg_type = RTM_FPM_ADD_EVPN_ES_BACKUP_NHG;
-	} else {
-		req->n.nlmsg_type = RTM_FPM_DEL_EVPN_ES_BACKUP_NHG;
-	}
-
-	return NLMSG_ALIGN(req->n.nlmsg_len);
+	return sonic_bpp_binding(dplane_ctx_get_ifindex(ctx),
+				 dplane_ctx_get_br_port_backup_nhg_id(ctx),
+				 dplane_ctx_get_op(ctx) ==
+				     DPLANE_OP_BR_PORT_DELETE,
+				 nl_buf, nl_buf_len);
 }
 
 static ssize_t
@@ -3590,7 +4008,13 @@ static int fpm_nl_enqueue(struct fpm_nl_ctx *fnc, struct zebra_dplane_ctx *ctx)
 	 * Ignore route from default table, because when mgmt port goes down,
 	 * zebra will remove the default route and causing ASIC to blackhole IO.
 	 */
-	if (dplane_ctx_get_table(ctx) == RT_TABLE_DEFAULT) {
+	if (
+#ifdef EVPN_MH_NHG_MAX_MEMBERS
+	    op != DPLANE_OP_EVPN_MH_NH_UPDATE &&
+	    op != DPLANE_OP_EVPN_MH_NHG_UPDATE &&
+	    op != DPLANE_OP_EVPN_MH_REPLAY_DONE &&
+#endif
+	    dplane_ctx_get_table(ctx) == RT_TABLE_DEFAULT) {
 		zlog_debug("%s: discard default table route", __func__);
 		return 0;
 	}
@@ -3700,7 +4124,8 @@ static int fpm_nl_enqueue(struct fpm_nl_ctx *fnc, struct zebra_dplane_ctx *ctx)
 	case DPLANE_OP_MAC_INSTALL:
 	case DPLANE_OP_MAC_DELETE:
 		/* FRR to SONiC: remote MACs only, which zebra learnt from BGP
-		 * EVPN. Local MACs come from SONiC and are not sent back.
+		 * EVPN. Local MACs come from SONiC and are not sent back. The
+		 * replay walk applies the same rule.
 		 */
 		if (!CHECK_FLAG(dplane_ctx_mac_get_update_flags(ctx),
 				DPLANE_MAC_REMOTE))
@@ -3829,6 +4254,23 @@ static int fpm_nl_enqueue(struct fpm_nl_ctx *fnc, struct zebra_dplane_ctx *ctx)
 
 		nl_buf_len += (size_t)rv;
 		break;
+
+#ifdef EVPN_MH_NHG_MAX_MEMBERS
+	case DPLANE_OP_EVPN_MH_NH_UPDATE:
+	case DPLANE_OP_EVPN_MH_NHG_UPDATE:
+	case DPLANE_OP_EVPN_MH_REPLAY_DONE:
+		rv = sonic_bpp_encode(ctx, nl_buf, sizeof(nl_buf));
+		if (rv < 0) {
+			flog_err(EC_ZEBRA_FPM_ENCODE_FAIL,
+				 "%s: protection message encode failed",
+				 __func__);
+			dplane_ctx_set_status(ctx,
+					      ZEBRA_DPLANE_REQUEST_FAILURE);
+			return 0;
+		}
+		nl_buf_len = (size_t)rv;
+		break;
+#endif
 
 	/* Un-handled by FPM at this time. */
 	case DPLANE_OP_PW_INSTALL:
@@ -4180,10 +4622,168 @@ static void fpm_rmac_send(struct event *t)
 	/* RMAC walk completed. */
 	if (fra.complete) {
 		WALK_FINISH(fra.fnc, FNE_RMAC_FINISHED);
-		/* A retry left from before must not stand in for the replay. */
-		event_cancel(&fra.fnc->t_pinwalk);
-		event_add_event(zrouter.master, fpm_pin_replay, fra.fnc, 0,
-				&fra.fnc->t_pinwalk);
+
+		/* Then the Ethernet Segment nexthops and the remote MACs, zebra to
+		 * fpmsyncd. Nexthops first: a MAC may point at one, and the receiver
+		 * drops a MAC naming a group it has not been told about. */
+		event_add_event(zrouter.master, fpm_fdb_nhg_replay, fra.fnc, 0,
+				&fra.fnc->t_macwalk);
+	}
+}
+
+/*
+ * Remote MAC replay, zebra to fpmsyncd. Remote MACs are the ones zebra learnt
+ * from BGP EVPN, which fpmsyncd writes to APP_DB VXLAN_FDB_TABLE. Local MACs
+ * travel the other way (fpm_read_hw_mac()) and are not replayed from here.
+ *
+ * On every FPM connect, after the LSP, NHG, RIB and RMAC walks:
+ *   fpm_mac_send()          walks the MAC table of every EVPN instance,
+ *   fpm_enqueue_evpn_mac()  queues each remote MAC as a DPLANE_OP_MAC_INSTALL,
+ *                           encoded exactly like a live install,
+ *   fpm_mac_replay_end()    then queues RTM_FPM_MAC_REPLAY_END.
+ * If the output buffer fills, the walk restarts a second later; sending a MAC
+ * twice is harmless. fpmsyncd uses the marker to retire the remote MACs the
+ * replay did not refresh, which is how it learns that a MAC it installed before
+ * a restart is gone.
+ */
+struct fpm_mac_arg {
+	struct zebra_dplane_ctx *ctx;
+	struct fpm_nl_ctx *fnc;
+	struct zebra_evpn *zevpn;
+	bool complete;
+};
+
+/*
+ * Marks the end of the replay so fpmsyncd can drop what it did not see. Sent
+ * out of band because it carries no dataplane context of its own.
+ */
+static void fpm_mac_replay_end(struct fpm_nl_ctx *fnc)
+{
+	struct nlmsghdr hdr = {};
+	size_t nl_len = NLMSG_LENGTH(0);
+
+	hdr.nlmsg_len = (uint32_t)nl_len;
+	hdr.nlmsg_type = RTM_FPM_MAC_REPLAY_END;
+	hdr.nlmsg_flags = NLM_F_REQUEST;
+
+	frr_mutex_lock_autounlock(&fnc->obuf_mutex);
+
+	if (STREAM_WRITEABLE(fnc->obuf) < (nl_len + FPM_HEADER_SIZE)) {
+		zlog_warn("%s: no room for the end-of-replay marker", __func__);
+		return;
+	}
+
+	stream_putc(fnc->obuf, 1);
+	stream_putc(fnc->obuf, 1);
+	stream_putw(fnc->obuf, (uint16_t)(nl_len + FPM_HEADER_SIZE));
+	stream_write(fnc->obuf, (const uint8_t *)&hdr, nl_len);
+
+	/* Nothing else may follow this on an idle session, so the buffer has to
+	 * be flushed here rather than by the next enqueue. */
+	event_add_write(fnc->fthread->master, fpm_write, fnc, fnc->socket,
+			&fnc->t_write);
+}
+
+static void fpm_enqueue_evpn_mac(struct hash_bucket *bucket, void *arg)
+{
+	struct fpm_mac_arg *fma = arg;
+	struct zebra_mac *zmac = bucket->data;
+	struct zebra_evpn *zevpn = fma->zevpn;
+	const struct zebra_vxlan_vni *vni;
+	const struct zebra_if *zif, *br_zif;
+	const struct interface *br_ifp;
+	struct ipaddr vtep_ip;
+	uint32_t nhg_id;
+	vlanid_t vid;
+	bool sticky;
+
+	if (!fma->complete)
+		return;
+
+	/* Local MACs originate from fpmsyncd; echoing them back is not a replay. */
+	if (!CHECK_FLAG(zmac->flags, ZEBRA_MAC_REMOTE))
+		return;
+
+	if (zevpn->vxlan_if == NULL)
+		return;
+
+	zif = zevpn->vxlan_if->info;
+	if (zif == NULL)
+		return;
+
+	br_ifp = zif->brslave_info.br_if;
+	if (br_ifp == NULL)
+		return;
+
+	vni = zebra_vxlan_if_vni_find(zif, zevpn->vni);
+	if (vni == NULL)
+		return;
+
+	sticky = !!CHECK_FLAG(zmac->flags,
+			      (ZEBRA_MAC_STICKY | ZEBRA_MAC_REMOTE_DEF_GW));
+
+	memset(&vtep_ip, 0, sizeof(vtep_ip));
+	if (zmac->es) {
+		nhg_id = zmac->es->nhg_id;
+		SET_IPADDR_NONE(&vtep_ip);
+	} else {
+		nhg_id = 0;
+		vtep_ip = zmac->fwd_info.r_vtep_ip;
+	}
+
+	br_zif = (const struct zebra_if *)br_ifp->info;
+	vid = IS_ZEBRA_IF_BRIDGE_VLAN_AWARE(br_zif) ? vni->access_vlan : 0;
+
+	dplane_ctx_reset(fma->ctx);
+	dplane_ctx_set_op(fma->ctx, DPLANE_OP_MAC_INSTALL);
+	dplane_mac_init(fma->ctx, zevpn->vxlan_if, br_ifp, vid, &zmac->macaddr,
+			vni->vni, &vtep_ip, sticky, nhg_id, DPLANE_MAC_REMOTE);
+
+	if (fpm_nl_enqueue(fma->fnc, fma->ctx) == -1) {
+		event_add_timer(zrouter.master, fpm_mac_send, fma->fnc, 1,
+				&fma->fnc->t_macwalk);
+		fma->complete = false;
+	}
+}
+
+static void fpm_enqueue_evpn_table(struct hash_bucket *bucket, void *arg)
+{
+	struct fpm_mac_arg *fma = arg;
+	struct zebra_evpn *zevpn = bucket->data;
+
+	fma->zevpn = zevpn;
+	if (zevpn->mac_table)
+		hash_iterate(zevpn->mac_table, fpm_enqueue_evpn_mac, fma);
+}
+
+static void fpm_mac_send(struct event *t)
+{
+	struct zebra_vrf *zvrf = zebra_vrf_get_evpn();
+	struct fpm_mac_arg fma;
+
+	fma.fnc = EVENT_ARG(t);
+	fma.ctx = dplane_ctx_alloc();
+	fma.zevpn = NULL;
+	fma.complete = true;
+
+	if (zvrf && zvrf->evpn_table)
+		hash_iterate(zvrf->evpn_table, fpm_enqueue_evpn_table, &fma);
+
+	dplane_ctx_fini(&fma.ctx);
+
+	/* fpmsyncd keeps a pin with the remote MACs, so it retires one the
+	 * replay does not refresh too.
+	 */
+	if (fma.complete && !fpm_pin_replay_all(fma.fnc)) {
+		event_add_timer(zrouter.master, fpm_mac_send, fma.fnc, 1,
+				&fma.fnc->t_macwalk);
+		fma.complete = false;
+	}
+
+	/* The marker must trail the MACs it accounts for. */
+	if (fma.complete) {
+		fpm_mac_replay_end(fma.fnc);
+		WALK_FINISH(fma.fnc, FNE_MAC_FINISHED);
 	}
 }
 
@@ -4224,6 +4824,13 @@ static void fpm_lsp_reset(struct event *t)
 	struct zebra_vrf *zvrf = vrf_info_lookup(VRF_DEFAULT);
 
 	hash_iterate(zvrf->lsp_table, fpm_lsp_reset_cb, NULL);
+
+	/* The ES peers do not wait for the walk; a retry pending from before
+	 * the connect writes only part of them.
+	 */
+	event_cancel(&fnc->t_espeers);
+	event_add_event(zrouter.master, fpm_es_peers_replay, fnc, 0,
+			&fnc->t_espeers);
 
 	/* Schedule next step: send LSPs */
 	event_add_event(zrouter.master, fpm_lsp_send, fnc, 0, &fnc->t_lspwalk);
@@ -4420,6 +5027,10 @@ static void fpm_process_event(struct event *t)
 		if (IS_ZEBRA_DEBUG_FPM)
 			zlog_debug("%s: RMAC walk finished", __func__);
 		break;
+	case FNE_MAC_FINISHED:
+		if (IS_ZEBRA_DEBUG_FPM)
+			zlog_debug("%s: remote MAC walk finished", __func__);
+		break;
 	case FNE_LSP_FINISHED:
 		if (IS_ZEBRA_DEBUG_FPM)
 			zlog_debug("%s: LSP walk finished", __func__);
@@ -4474,7 +5085,12 @@ static int fpm_nl_finish_early(struct fpm_nl_ctx *fnc)
 	event_cancel(&fnc->t_ribwalk);
 	event_cancel(&fnc->t_rmacreset);
 	event_cancel(&fnc->t_rmacwalk);
+	event_cancel(&fnc->t_macwalk);
 	event_cancel(&fnc->t_pinwalk);
+	event_cancel(&fnc->t_espeers);
+#ifdef EVPN_MH_NHG_MAX_MEMBERS
+	event_cancel(&fnc->t_bppreplay);
+#endif
 	event_cancel(&fnc->t_event);
 	event_cancel(&fnc->t_nhg);
 	event_cancel_async(fnc->fthread->master, &fnc->t_read, NULL);
@@ -4497,6 +5113,7 @@ static int fpm_nl_finish_early(struct fpm_nl_ctx *fnc)
 
 static int fpm_nl_finish_late(struct fpm_nl_ctx *fnc)
 {
+	struct fpm_es_peers_entry *ep;
 	struct fpm_hw_mac_entry *e;
 	struct fpm_pin *p;
 
@@ -4523,6 +5140,10 @@ static int fpm_nl_finish_late(struct fpm_nl_ctx *fnc)
 	fpm_pin_work_fini(&pins_unwritten);
 	fpm_pin_work_fini(&pins_draining);
 	atomic_store_explicit(&mac_pin_count, 0, memory_order_relaxed);
+
+	while ((ep = fpm_es_peers_pop(&es_peers)))
+		XFREE(MTYPE_FPM_ES_PEERS, ep);
+	fpm_es_peers_fini(&es_peers);
 
 	return 0;
 }
@@ -4629,6 +5250,148 @@ skip:
 	return 0;
 }
 
+/*
+ * EVPN multihoming programs its Ethernet Segment nexthops and groups with
+ * netlink_talk() rather than through the dataplane, so no provider ever sees
+ * them and SONiC has had to read them back out of the kernel. Patch 0122
+ * exposes them as hooks; carrying them over FPM here is what lets fdbsyncd stop
+ * snooping the kernel for L2 nexthop groups.
+ *
+ * The wire format is the one the kernel would have been given, so the receiver
+ * decodes exactly what it decodes today: NHA_FDB marks it as an FDB nexthop,
+ * then NHA_GATEWAY for a single VTEP or NHA_GROUP for a set of member ids.
+ */
+static void fpm_fdb_nh_send(int cmd, uint32_t id, const struct ipaddr *vtep_ip,
+			    uint32_t nh_cnt, const struct nh_grp *nh_ids)
+{
+	struct fpm_nl_ctx *fnc = gfnc;
+	uint32_t members[FPM_FDB_NH_MAX_MEMBERS];
+	struct fpm_fdb_nh nh = {};
+	uint8_t buf[1024];
+	size_t nl_len;
+	uint32_t i;
+
+	if (fnc == NULL || fnc->socket == -1 || fnc->connecting)
+		return;
+
+	nh.id = id;
+	nh.del = (cmd == RTM_DELNEXTHOP);
+
+	if (!nh.del && vtep_ip != NULL) {
+		if (IS_IPADDR_V4(vtep_ip)) {
+			nh.family = AF_INET;
+			memcpy(nh.addr, &vtep_ip->ipaddr_v4, IPV4_MAX_BYTELEN);
+		} else {
+			nh.family = AF_INET6;
+			memcpy(nh.addr, &vtep_ip->ipaddr_v6, IPV6_MAX_BYTELEN);
+		}
+	} else if (!nh.del) {
+		if (nh_cnt > FPM_FDB_NH_MAX_MEMBERS)
+			nh_cnt = FPM_FDB_NH_MAX_MEMBERS;
+		for (i = 0; i < nh_cnt; i++)
+			members[i] = nh_ids[i].id;
+		nh.member_cnt = nh_cnt;
+		nh.members = members;
+	}
+
+	nl_len = fpm_fdb_nh_encode(&nh, buf, sizeof(buf));
+	if (nl_len == 0) {
+		zlog_warn("%s: could not encode fdb-nh %u", __func__, id);
+		return;
+	}
+
+	frr_mutex_lock_autounlock(&fnc->obuf_mutex);
+
+	if (STREAM_WRITEABLE(fnc->obuf) < (nl_len + FPM_HEADER_SIZE)) {
+		atomic_fetch_add_explicit(&fnc->counters.buffer_full, 1,
+					  memory_order_relaxed);
+		zlog_warn("%s: no room for fdb-nh %u", __func__, id);
+		return;
+	}
+
+	stream_putc(fnc->obuf, 1);
+	stream_putc(fnc->obuf, 1);
+	stream_putw(fnc->obuf, (uint16_t)(nl_len + FPM_HEADER_SIZE));
+	stream_write(fnc->obuf, buf, nl_len);
+
+	/* An Ethernet Segment can settle without any other traffic following it,
+	 * so this has to be flushed here rather than by the next enqueue. */
+	event_add_write(fnc->fthread->master, fpm_write, fnc, fnc->socket,
+			&fnc->t_write);
+}
+
+static int fpm_fdb_nh_update(int cmd, uint32_t nh_id,
+			     const struct ipaddr *vtep_ip)
+{
+	fpm_fdb_nh_send(cmd, nh_id, vtep_ip, 0, NULL);
+	return 0;
+}
+
+static int fpm_fdb_nhg_update(int cmd, uint32_t nhg_id, uint32_t nh_cnt,
+			      const struct nh_grp *nh_ids)
+{
+	fpm_fdb_nh_send(cmd, nhg_id, NULL, nh_cnt, nh_ids);
+	return 0;
+}
+
+static void fpm_fdb_nh_replay_cb(struct hash_bucket *bucket, void *arg)
+{
+	struct zebra_evpn_l2_nh *nh = bucket->data;
+
+	fpm_fdb_nh_send(RTM_NEWNEXTHOP, nh->nh_id, &nh->vtep_ip, 0, NULL);
+}
+
+static void fpm_fdb_nhg_replay_cb(struct hash_bucket *bucket, void *arg)
+{
+	struct zebra_evpn_es *es = bucket->data;
+	struct nh_grp nh_ids[ES_VTEP_MAX_CNT];
+	struct zebra_evpn_es_vtep *es_vtep;
+	struct listnode *node;
+	uint32_t nh_cnt = 0;
+
+	if (!es->nhg_id)
+		return;
+
+	for (ALL_LIST_ELEMENTS_RO(es->es_vtep_list, node, es_vtep)) {
+		if (!es_vtep->nh)
+			continue;
+
+		if (nh_cnt >= ES_VTEP_MAX_CNT)
+			break;
+
+		memset(&nh_ids[nh_cnt], 0, sizeof(struct nh_grp));
+		nh_ids[nh_cnt].id = es_vtep->nh->nh_id;
+		++nh_cnt;
+	}
+
+	if (nh_cnt)
+		fpm_fdb_nh_send(RTM_NEWNEXTHOP, es->nhg_id, NULL, nh_cnt,
+				nh_ids);
+}
+
+/*
+ * Ethernet Segment nexthops are programmed outside the dataplane, so nothing
+ * else re-sends them after a reconnect. The receiver validates a group against
+ * its members and drops a MAC naming a group it has not seen, so the order here
+ * is load-bearing: single nexthops, then the groups built from them, then the
+ * MACs that point at either.
+ */
+static void fpm_fdb_nhg_replay(struct event *t)
+{
+	struct fpm_nl_ctx *fnc = EVENT_ARG(t);
+
+	if (zmh_info != NULL) {
+		if (zmh_info->nh_ip_table != NULL)
+			hash_iterate(zmh_info->nh_ip_table,
+				     fpm_fdb_nh_replay_cb, NULL);
+		if (zmh_info->nhg_table != NULL)
+			hash_iterate(zmh_info->nhg_table,
+				     fpm_fdb_nhg_replay_cb, NULL);
+	}
+
+	event_add_event(zrouter.master, fpm_mac_send, fnc, 0, &fnc->t_macwalk);
+}
+
 static int fpm_nl_new(struct event_loop *tm)
 {
 	struct zebra_dplane_provider *prov = NULL;
@@ -4643,9 +5406,12 @@ static int fpm_nl_new(struct event_loop *tm)
 	if (IS_ZEBRA_DEBUG_DPLANE)
 		zlog_debug("%s register status: %d", prov_name, rv);
 
+	hook_register(zebra_fdb_nh_update, fpm_fdb_nh_update);
+	hook_register(zebra_fdb_nhg_update, fpm_fdb_nhg_update);
 	hook_register(zebra_dplane_mac_read, fpm_dplane_mac_read);
 	hook_register(zebra_dplane_mac_port_flush, fpm_dplane_mac_port_flush);
 	hook_register(zebra_dplane_mac_port_up, fpm_dplane_mac_port_up);
+	hook_register(zebra_evpn_es_peers_update, fpm_es_peers_update);
 
 	install_node(&fpm_node);
 	install_element(ENABLE_NODE, &fpm_show_status_cmd);
