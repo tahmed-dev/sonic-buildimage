@@ -61,3 +61,4 @@
 0134-zebra-track-the-FPM-generation-on-locally-learned-MACs.patch
 0135-zebra-notify-dataplane-modules-of-FDB-nexthop-group-p.patch
 0136-SONiC-ONLY-dplane-fpm-sonic-add-app-db-deps.patch
+0137-zebra-probe-a-host-before-dropping-its-withdrawn-pure-L3-sync.patch

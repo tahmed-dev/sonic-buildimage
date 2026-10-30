@@ -1,0 +1,874 @@
+From: Tamer Ahmed <tamerahmed@microsoft.com>
+Date: Fri, 30 Oct 2026 11:41:45 -0700
+Subject: [PATCH] zebra: probe a host before dropping its withdrawn pure-L3
+ sync
+
+An ES peer withdraws the pure-L3 RT-2 of a host when it loses its own
+neighbor for it: its link to the host goes down, or its ARP/ND entry is
+flushed or deleted. The host can still be behind this switch's link to
+the same ES, yet the synced copy was torn down at once, so traffic for
+the host arriving here was dropped or punted until the host was learned
+again, which on a quiet host may never happen.
+
+As an L2VNI ES peer does with its sync neighbors, keep the copy
+forwarding while this switch's link to the ES is up, and have the
+kernel probe the host: the copy is handed to the kernel as a local
+entry in PROBE with the same lladdr. If the host answers here, or its
+ARP/ND reaches this switch, the kernel entry becomes REACHABLE or STALE
+and is learned as a local neighbor, so this switch originates the
+host. If it answers the peer instead, the peer learns it and its
+advertisement refreshes the copy. If it does not answer, the kernel
+fails the entry and the copy goes.
+
+The copy is not kept as a NOARP entry for the duration: the kernel
+never updates one from received ARP/ND, so a host whose replies reach
+this switch could then be learned by neither switch until it expired.
+
+A kernel report in PROBE or DELAY is no longer taken as a local learn
+on these SVIs, at run time or when tracked neighbors are replayed: the
+kernel never reports a newly seen host in those states, and the PROBE
+that hands a copy over can be reported after the hold already ended.
+When a held copy is taken over, the local entry the kernel reported is
+written back, in case the peer's advertisement rewrote it meanwhile.
+
+A new "evpn mh l3vni-neigh-holdtime", 60 seconds by default, bounds the
+wait; on expiry the copy goes and the kernel is asked to resolve the
+host afresh, and 0 removes the copy at once as before. A copy is only
+held while it is installed on its BD's SVI, which is up, and is the
+host's only sync-MAC pin, on a bond in the BD that is a local ES whose
+link is up and not in LACP bypass; it goes when that link goes down,
+the port stops being an ES or enters bypass, or the BD gains an L2VNI.
+The hold reuses the neighbor's hold timer, so "show evpn arp-cache vni
+<L3VNI> ip <IP>" shows it as it does an L2VNI peer's hold.
+
+The L3MH topotest disables the hold on the ES pair, since its other
+cases expect a withdrawn copy to go at once, and covers it in a case of
+its own.
+
+Signed-off-by: Tamer Ahmed <tamerahmed@microsoft.com>
+Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>
+---
+ doc/user/bgp.rst                              |  13 +
+ tests/topotests/bgp_evpn_l3mh/leaf1/frr.conf  |   3 +
+ tests/topotests/bgp_evpn_l3mh/leaf2/frr.conf  |   3 +
+ .../topotests/bgp_evpn_l3mh/test_evpn_l3mh.py | 172 +++++++++++++
+ zebra/zebra_evpn_mh.c                         |  33 ++-
+ zebra/zebra_evpn_mh.h                         |   7 +
+ zebra/zebra_evpn_neigh.c                      | 231 +++++++++++++++++-
+ zebra/zebra_evpn_neigh.h                      |   3 +-
+ zebra/zebra_neigh.c                           |   2 +-
+ zebra/zebra_vty.c                             |  13 +
+ zebra/zebra_vxlan.c                           |   8 +-
+ zebra/zebra_vxlan.h                           |   2 +-
+ 12 files changed, 474 insertions(+), 16 deletions(-)
+
+diff --git a/doc/user/bgp.rst b/doc/user/bgp.rst
+index 90234cc321..f1359e9f25 100644
+--- a/doc/user/bgp.rst
++++ b/doc/user/bgp.rst
+@@ -3887,6 +3887,19 @@ Specifying ``advertise-all-vni``, which lives under
+        address-family l2vpn evpn
+         advertise-all-vni l3vni-neigh
+ 
++.. clicmd:: evpn mh l3vni-neigh-holdtime (0-86400)
++
++   When an ES peer withdraws the pure-L3 RT-2 of a host this leaf has synced,
++   for example because the peer lost its own link to the host or its ARP/ND
++   entry, the synced neighbor keeps forwarding as long as this leaf's link to
++   the ES is up, and the kernel probes the host. If the host answers this leaf,
++   the leaf learns it as a local neighbor and advertises it; if it answers the
++   peer, the peer's new advertisement refreshes the synced neighbor; if it does
++   not answer, the neighbor is removed. This zebra command sets the longest
++   time the neighbor is kept waiting for that outcome, after which it is
++   removed and the kernel asked to resolve the host afresh. The default is 60
++   seconds; 0 removes the neighbor as soon as it is withdrawn.
++
+ A more comprehensive configuration example can be found in the :ref:`evpn` page.
+ 
+ .. _bgp-evpn-bum-handling:
+diff --git a/tests/topotests/bgp_evpn_l3mh/leaf1/frr.conf b/tests/topotests/bgp_evpn_l3mh/leaf1/frr.conf
+index 06b61fd080..2520f19488 100644
+--- a/tests/topotests/bgp_evpn_l3mh/leaf1/frr.conf
++++ b/tests/topotests/bgp_evpn_l3mh/leaf1/frr.conf
+@@ -2,6 +2,9 @@ frr defaults datacenter
+ !
+ hostname leaf1
+ !
++! A withdrawn sync is removed at once except in test_pure_l3_sync_withdraw_probes_host
++evpn mh l3vni-neigh-holdtime 0
++!
+ vrf vrf1
+  vni 4000
+ exit-vrf
+diff --git a/tests/topotests/bgp_evpn_l3mh/leaf2/frr.conf b/tests/topotests/bgp_evpn_l3mh/leaf2/frr.conf
+index 85c51a6676..482f800b3b 100644
+--- a/tests/topotests/bgp_evpn_l3mh/leaf2/frr.conf
++++ b/tests/topotests/bgp_evpn_l3mh/leaf2/frr.conf
+@@ -2,6 +2,9 @@ frr defaults datacenter
+ !
+ hostname leaf2
+ !
++! A withdrawn sync is removed at once except in test_pure_l3_sync_withdraw_probes_host
++evpn mh l3vni-neigh-holdtime 0
++!
+ vrf vrf1
+  vni 4000
+ exit-vrf
+diff --git a/tests/topotests/bgp_evpn_l3mh/test_evpn_l3mh.py b/tests/topotests/bgp_evpn_l3mh/test_evpn_l3mh.py
+index 08d2379225..07eed37b52 100644
+--- a/tests/topotests/bgp_evpn_l3mh/test_evpn_l3mh.py
++++ b/tests/topotests/bgp_evpn_l3mh/test_evpn_l3mh.py
+@@ -2362,6 +2362,178 @@ def test_pure_l3_arp_delete_withdraws_sync():
+     _expect(lambda: _synced_pinned(leaf2))
+ 
+ 
++def _l3vni_neigh_holdtime(dut, secs):
++    dut.vtysh_cmd("configure terminal\nevpn mh l3vni-neigh-holdtime %d\n" % secs)
++
++
++def _origin_withdrawn(dut):
++    """None once leaf1 (AS 65011) no longer originates host1's pure-L3 RT-2."""
++    if _pure_l3_rt2_path(dut, 65011) is None:
++        return None
++    return "%s still originates host1" % dut.name
++
++
++def test_pure_l3_sync_withdraw_probes_host():
++    """
++    With an l3vni-neigh-holdtime, when the origin (leaf1) withdraws host1 while
++    the ES peer (leaf2) still has its link to the ES, leaf2 keeps its synced
++    copy forwarding and has the kernel probe host1 instead of removing it:
++      * host1 reachable only through leaf2 (its link to leaf1 down): host1
++        answers, and leaf2 learns it as a local neighbor and originates it;
++      * host1 not answering ARP: leaf2 probes it, then removes the copy,
++        neighbor and sync-MAC pin;
++      * leaf1 advertising host1 again while leaf2 is still probing: leaf2's copy
++        is synced again, and the probe's notification is not taken as a local
++        learn.
++    leaf2's probe is slowed down so that it can be observed.
++    """
++    tgen = get_topogen()
++    if tgen.routers_have_failure():
++        pytest.skip(tgen.errors)
++
++    leaf1 = tgen.gears["leaf1"]
++    leaf2 = tgen.gears["leaf2"]
++    host1 = tgen.gears["host1"]
++    svi = "vlan%d" % HOST_VID
++    ip = HOST_IP["host1"]
++    host1_mac = _host_bond_mac(host1)
++    gw_mac = leaf1.run("cat /sys/class/net/%s/address" % svi).strip()
++    probe_sysctls = ("retrans_time_ms", "ucast_solicit")
++    saved = {
++        k: leaf2.run("sysctl -n net.ipv4.neigh.%s.%s" % (svi, k)).strip()
++        for k in probe_sysctls
++    }
++    _ping(host1, ANYCAST_GW)
++
++    def _expect(fn):
++        _, result = topotest.run_and_expect(fn, None, count=WAIT_COUNT, wait=WAIT_STEP)
++        assert result is None, result
++
++    def _detail():
++        out = leaf2.vtysh_cmd("show evpn arp-cache vni %d ip %s json" % (L3VNI, ip))
++        try:
++            return json.loads(out) if out.strip() else {}
++        except ValueError:
++            return {}
++
++    def _baseline():
++        if _pure_l3_rt2_path(leaf1, 65011) is None:
++            return "leaf1 does not originate host1"
++        if not _host1_synced(leaf2):
++            return "host1 not synced on leaf2: %s" % leaf2.run("ip neigh show dev %s" % svi)
++        if not _mac_static_pinned(leaf2, host1_mac, HOST_VID):
++            return "host1 sync-MAC pin missing on leaf2"
++        if _detail().get("peerActiveHold"):
++            return "leaf2 still holds host1"
++        return None
++
++    def _probing():
++        line = _host1_neigh_line(leaf2) or ""
++        if "PROBE" not in line.split() or "extern_learn" in line:
++            return "leaf2's kernel is not probing host1: %s" % line
++        if not _detail().get("peerActiveHold"):
++            return "zebra on leaf2 does not hold host1: %s" % _detail()
++        return None
++
++    def _taken_over():
++        if not _host1_local(leaf2):
++            return "leaf2 did not learn host1: %s" % leaf2.run("ip neigh show dev %s" % svi)
++        path = _pure_l3_rt2_path(leaf2, 65012)
++        if path is None or path.get("esi") != ES1_ID:
++            return "leaf2 does not originate host1 with the ES: %s" % path
++        return None
++
++    def _removed():
++        if _host1_synced(leaf2) or _host1_local(leaf2):
++            return "leaf2 still has host1: %s" % leaf2.run("ip neigh show dev %s" % svi)
++        if _mac_static_pinned(leaf2, host1_mac, HOST_VID):
++            return "leaf2 still has the sync-MAC pin"
++        if _detail().get("l3NeighSync") or _detail().get("peerActiveHold"):
++            return "zebra on leaf2 still has host1: %s" % _detail()
++        return None
++
++    def _synced_only():
++        bad = _baseline()
++        if bad:
++            return bad
++        if _pure_l3_rt2_path(leaf2, 65012) is not None:
++            return "leaf2 originates host1"
++        return None
++
++    def _silent(on):
++        if on:
++            host1.run(
++                "ip neigh replace %s lladdr %s dev bond0 nud permanent" % (ANYCAST_GW, gw_mac)
++            )
++        host1.run("ip link set dev bond0 arp %s" % ("off" if on else "on"))
++
++    def _restore():
++        # leaf2 may own host1 now: drop that first, or leaf1's copy of leaf2's
++        # route would keep leaf1 from learning host1 itself.
++        if _host1_local(leaf2):
++            leaf2.run("ip neigh del %s dev %s" % (ip, svi))
++            _expect(
++                lambda: None if not _host1_synced(leaf1) else "leaf1 still syncs host1"
++            )
++        host1.run("ip neigh del %s dev bond0 2>/dev/null" % ANYCAST_GW)
++        _ping(host1, ANYCAST_GW)
++        _expect(_baseline)
++
++    _expect(_baseline)
++    _l3vni_neigh_holdtime(leaf2, 60)
++    try:
++        # host1's link to leaf1 goes down: leaf1 withdraws, leaf2 probes host1
++        # over its own link, and host1 answers it.
++        host1.run("ip link set dev host1-eth0 down")
++        try:
++            _expect(partial(_origin_withdrawn, leaf1))
++            _expect(_taken_over)
++        finally:
++            host1.run("ip link set dev host1-eth0 up")
++        _expect(partial(check_local_es_zebra, leaf1, ES1_ID))
++        _restore()
++
++        # About 20 s of unanswered probes on leaf2 from here on.
++        leaf2.run(
++            "sysctl -w net.ipv4.neigh.%s.retrans_time_ms=4000 "
++            "net.ipv4.neigh.%s.ucast_solicit=5" % (svi, svi)
++        )
++
++        # host1 stops answering ARP and leaf1 loses it: leaf2 probes, then
++        # removes its copy.
++        _silent(True)
++        try:
++            leaf1.run("ip neigh del %s dev %s" % (ip, svi))
++            _expect(partial(_origin_withdrawn, leaf1))
++            _expect(_probing)
++            _expect(_removed)
++        finally:
++            _silent(False)
++        _restore()
++
++        # leaf1 advertises host1 again while leaf2 still probes it: leaf2 syncs
++        # it again, and does not take the probe's notification as a learn.
++        _silent(True)
++        try:
++            leaf1.run("ip neigh del %s dev %s" % (ip, svi))
++            _expect(partial(_origin_withdrawn, leaf1))
++            _expect(_probing)
++            leaf1.run(
++                "ip neigh replace %s lladdr %s dev %s nud reachable" % (ip, host1_mac, svi)
++            )
++            _expect(_synced_only)
++            _assert_settled(lambda: _synced_only() is not None, _synced_only)
++        finally:
++            _silent(False)
++    finally:
++        _l3vni_neigh_holdtime(leaf2, 0)
++        leaf2.run(
++            "sysctl -w "
++            + " ".join("net.ipv4.neigh.%s.%s=%s" % (svi, k, v) for k, v in saved.items())
++        )
++        _restore()
++
++
+ def test_pure_l3_synced_neigh_survives_kernel_flush():
+     """
+     A synced (remote) pure-L3 neighbor is owned by BGP, not the kernel. On the
+diff --git a/zebra/zebra_evpn_mh.c b/zebra/zebra_evpn_mh.c
+index 91ccb0983a..91a05b7131 100644
+--- a/zebra/zebra_evpn_mh.c
++++ b/zebra/zebra_evpn_mh.c
+@@ -2720,10 +2720,13 @@ static void zebra_evpn_es_local_info_clear(struct zebra_evpn_es **esp)
+ 		       | ZEBRA_EVPNES_BYPASS);
+ 
+ 	/* Refresh any pure-L3 RT-2s for hosts behind this port; with the local
+-	 * ES gone they must be withdrawn.
++	 * ES gone they must be withdrawn. Held pure-L3 neighbors pinned to it
++	 * lose the ES link they were held for.
+ 	 */
+-	if (zif)
++	if (zif) {
+ 		zebra_evpn_l3vni_readvertise_acc_port(zif->ifp);
++		zebra_evpn_l3vni_held_neigh_release(zif->ifp->ifindex);
++	}
+ 
+ 	/* remove from the ES list */
+ 	list_delete_node(zmh_info->local_es_list, &es->local_es_listnode);
+@@ -3187,9 +3190,12 @@ void zebra_evpn_es_bypass_update(struct zebra_evpn_es *es,
+ 		zebra_evpn_es_br_port_dplane_update_all_vids(es, __func__);
+ 
+ 	/* bypass toggling changes whether hosts behind this port carry the ESI;
+-	 * refresh their pure-L3 RT-2s.
++	 * refresh their pure-L3 RT-2s. In bypass the port is no longer part of
++	 * the ES that its held pure-L3 neighbors were held for.
+ 	 */
+ 	zebra_evpn_l3vni_readvertise_acc_port(ifp);
++	if (bypass)
++		zebra_evpn_l3vni_held_neigh_release(ifp->ifindex);
+ }
+ 
+ void zebra_evpn_es_bypass_cfg_update(struct zebra_if *zif, bool bypass)
+@@ -3378,6 +3384,10 @@ void zebra_evpn_es_if_oper_state_change(struct zebra_if *zif, bool up)
+ 	else
+ 		es->flags &= ~ZEBRA_EVPNES_OPER_UP;
+ 
++	/* Held pure-L3 neighbors behind the ES can no longer be reached here. */
++	if (!up)
++		zebra_evpn_l3vni_held_neigh_release(zif->ifp->ifindex);
++
+ 	if (!zebra_evpn_es_run_df_election(es, __func__)) {
+ 		if (IS_ZEBRA_DEBUG_EVPN_MH_ES)
+ 			zlog_debug("%s: es %s df election returned false", __func__, es->esi_str);
+@@ -3742,6 +3752,7 @@ void zebra_evpn_mh_json(json_object *json)
+ 
+ 	json_object_int_add(json, "macHoldtime", zmh_info->mac_hold_time);
+ 	json_object_int_add(json, "neighHoldtime", zmh_info->neigh_hold_time);
++	json_object_int_add(json, "l3vniNeighHoldtime", zmh_info->l3vni_neigh_hold_time);
+ 	json_object_int_add(json, "startupDelay", zmh_info->startup_delay_time);
+ 	json_object_string_add(
+ 		json, "startupDelayTimer",
+@@ -3776,6 +3787,7 @@ void zebra_evpn_mh_print(struct vty *vty)
+ 	vty_out(vty, "EVPN MH:\n");
+ 	vty_out(vty, "  mac-holdtime: %ds, neigh-holdtime: %ds\n",
+ 		zmh_info->mac_hold_time, zmh_info->neigh_hold_time);
++	vty_out(vty, "  l3vni-neigh-holdtime: %ds\n", zmh_info->l3vni_neigh_hold_time);
+ 	vty_out(vty, "  startup-delay: %ds, start-delay-timer: %s\n",
+ 		zmh_info->startup_delay_time,
+ 		event_timer_to_hhmmss(thread_buf, sizeof(thread_buf),
+@@ -4882,6 +4894,9 @@ void zebra_evpn_mh_config_write(struct vty *vty)
+ 		vty_out(vty, "evpn mh neigh-holdtime %d\n",
+ 			zmh_info->neigh_hold_time);
+ 
++	if (zmh_info->l3vni_neigh_hold_time != ZEBRA_EVPN_MH_L3VNI_NEIGH_HOLD_TIME_DEF)
++		vty_out(vty, "evpn mh l3vni-neigh-holdtime %d\n", zmh_info->l3vni_neigh_hold_time);
++
+ 	if (zmh_info->startup_delay_time != ZEBRA_EVPN_MH_STARTUP_DELAY_DEF)
+ 		vty_out(vty, "evpn mh startup-delay %d\n",
+ 			zmh_info->startup_delay_time);
+@@ -4901,6 +4916,17 @@ int zebra_evpn_mh_neigh_holdtime_update(struct vty *vty,
+ 	return 0;
+ }
+ 
++int zebra_evpn_mh_l3vni_neigh_holdtime_update(struct vty *vty, uint32_t duration,
++					      bool set_default)
++{
++	if (set_default)
++		duration = ZEBRA_EVPN_MH_L3VNI_NEIGH_HOLD_TIME_DEF;
++
++	zmh_info->l3vni_neigh_hold_time = duration;
++
++	return 0;
++}
++
+ int zebra_evpn_mh_mac_holdtime_update(struct vty *vty,
+ 		uint32_t duration, bool set_default)
+ {
+@@ -4948,6 +4974,7 @@ void zebra_evpn_mh_init(void)
+ 
+ 	zmh_info->mac_hold_time = ZEBRA_EVPN_MH_MAC_HOLD_TIME_DEF;
+ 	zmh_info->neigh_hold_time = ZEBRA_EVPN_MH_NEIGH_HOLD_TIME_DEF;
++	zmh_info->l3vni_neigh_hold_time = ZEBRA_EVPN_MH_L3VNI_NEIGH_HOLD_TIME_DEF;
+ 	/* setup ES tables */
+ 	RB_INIT(zebra_es_rb_head, &zmh_info->es_rb_tree);
+ 	zmh_info->local_es_list = list_new();
+diff --git a/zebra/zebra_evpn_mh.h b/zebra/zebra_evpn_mh.h
+index 7172fae8f3..4836009193 100644
+--- a/zebra/zebra_evpn_mh.h
++++ b/zebra/zebra_evpn_mh.h
+@@ -325,6 +325,11 @@ struct zebra_evpn_mh_info {
+ #define ZEBRA_EVPN_MH_MAC_HOLD_TIME_DEF (18 * 60)
+ 	int neigh_hold_time;
+ #define ZEBRA_EVPN_MH_NEIGH_HOLD_TIME_DEF (18 * 60)
++	/* Longest time a pure-L3 (no-L2VNI) synced neighbor withdrawn by its ES
++	 * peer is kept while the kernel probes the host; 0 removes it at once.
++	 */
++	int l3vni_neigh_hold_time;
++#define ZEBRA_EVPN_MH_L3VNI_NEIGH_HOLD_TIME_DEF 60
+ 
+ 	/* During this period access ports will be held in a protodown
+ 	 * state
+@@ -458,6 +463,8 @@ extern int zebra_evpn_mh_mac_holdtime_update(struct vty *vty,
+ void zebra_evpn_mh_config_write(struct vty *vty);
+ int zebra_evpn_mh_neigh_holdtime_update(struct vty *vty,
+ 		uint32_t duration, bool set_default);
++int zebra_evpn_mh_l3vni_neigh_holdtime_update(struct vty *vty, uint32_t duration,
++					      bool set_default);
+ void zebra_evpn_es_local_br_port_update(struct zebra_if *zif);
+ extern int zebra_evpn_mh_startup_delay_update(struct vty *vty,
+ 					      uint32_t duration,
+diff --git a/zebra/zebra_evpn_neigh.c b/zebra/zebra_evpn_neigh.c
+index 531591edd8..562a13f5f6 100644
+--- a/zebra/zebra_evpn_neigh.c
++++ b/zebra/zebra_evpn_neigh.c
+@@ -207,6 +207,37 @@ static void zebra_evpn_l3vni_sync_mac_del(struct zebra_neigh *n);
+ static void zebra_evpn_l3vni_sync_mac_unpin(struct zebra_neigh *n);
+ static void zebra_evpn_l3vni_remote_neigh_reinstall(vni_t l3vni, struct zebra_neigh *n);
+ 
++/* A remote pure-L3 neighbor its ES peer withdrew, kept forwarding while the
++ * kernel probes the host (see zebra_evpn_l3vni_remote_neigh_del()).
++ */
++static bool zebra_evpn_l3vni_remote_neigh_is_held(const struct zebra_neigh *n)
++{
++	return !n->mac && CHECK_FLAG(n->flags, ZEBRA_NEIGH_REMOTE) &&
++	       event_is_scheduled(n->hold_timer);
++}
++
++static void zebra_evpn_l3vni_remote_neigh_hold_stop(struct zebra_neigh *n, const char *reason)
++{
++	if (!event_is_scheduled(n->hold_timer))
++		return;
++
++	if (IS_ZEBRA_DEBUG_EVPN_MH_L3_NEIGH)
++		zlog_debug("remote L3VNI-neigh hold stop (%s) ip %pIA mac %pEA L3-VNI %u", reason,
++			   &n->ip, &n->emac, n->zevpn->vni);
++	event_cancel(&n->hold_timer);
++}
++
++/* Hand a held copy to the kernel: a local entry in PROBE with the same lladdr
++ * keeps forwarding while the kernel probes the host by unicast, and its
++ * verdict ends the hold (see zebra_evpn_l3vni_local_neigh_update() and _del()).
++ */
++static void zebra_evpn_l3vni_remote_neigh_probe(struct zebra_neigh *n, struct interface *svi_ifp)
++{
++	dplane_local_neigh_add(svi_ifp, &n->ip, &n->emac,
++			       !!CHECK_FLAG(n->flags, ZEBRA_NEIGH_ROUTER_FLAG), false /* set_static */,
++			       false /* set_inactive */, true /* trigger_probe */);
++}
++
+ int neigh_list_cmp(void *p1, void *p2)
+ {
+ 	const struct zebra_neigh *n1 = p1;
+@@ -527,7 +558,7 @@ static void zebra_evpn_l3vni_neigh_del_one(struct zebra_evpn *zevpn, struct zebr
+  */
+ int zebra_evpn_l3vni_local_neigh_update(struct interface *ifp, struct interface *br_if,
+ 					const struct ipaddr *ip, const struct ethaddr *macaddr,
+-					bool is_own, bool is_router)
++					uint16_t state, bool is_own, bool is_router)
+ {
+ 	struct zebra_evpn *zevpn;
+ 	struct zebra_neigh *n;
+@@ -547,6 +578,15 @@ int zebra_evpn_l3vni_local_neigh_update(struct interface *ifp, struct interface
+ 	if (IS_IPADDR_V6(ip) && IN6_IS_ADDR_LINKLOCAL(&ip->ipaddr_v6))
+ 		return 0;
+ 
++	/* PROBE and DELAY are the kernel re-validating an entry, never a host
++	 * newly seen. Among them is the PROBE that hands a held copy to the
++	 * kernel (zebra_evpn_l3vni_remote_neigh_probe()), whose notification can
++	 * arrive after the hold already ended. Only REACHABLE or STALE shows the
++	 * host on this switch's link.
++	 */
++	if (CHECK_FLAG(state, NUD_PROBE | NUD_DELAY))
++		return 0;
++
+ 	if (!zebra_evpn_l3vni_neigh_sync_bd(ifp, br_if, &vni, &vtep_ip, &vid)) {
+ 		if (IS_ZEBRA_DEBUG_EVPN_MH_L3_NEIGH)
+ 			zlog_debug("local neigh ip %pIA on %s: not an L3VNI-neigh BD", ip,
+@@ -560,6 +600,7 @@ int zebra_evpn_l3vni_local_neigh_update(struct interface *ifp, struct interface
+ 	zevpn->local_vtep_ip = vtep_ip;
+ 
+ 	n = zebra_evpn_neigh_lookup(zevpn, ip);
++
+ 	if (!n) {
+ 		/* Keep the hold taken above as this neighbor's reference. */
+ 		n = zebra_evpn_neigh_add(zevpn, ip, macaddr, NULL, ZEBRA_NEIGH_LOCAL);
+@@ -574,6 +615,14 @@ int zebra_evpn_l3vni_local_neigh_update(struct interface *ifp, struct interface
+ 		zebra_evpn_l3_neigh_sync_unref(zevpn);
+ 
+ 		if (CHECK_FLAG(n->flags, ZEBRA_NEIGH_REMOTE)) {
++			/* A held copy was withdrawn: the peer no longer claims
++			 * the host, so there is no peer copy to fall back to,
++			 * and the kernel already owns the entry.
++			 */
++			bool withdrawn = zebra_evpn_l3vni_remote_neigh_is_held(n);
++
++			zebra_evpn_l3vni_remote_neigh_hold_stop(n, "local learn");
++
+ 			/* Local learn supersedes the peer's sync: remove the
+ 			 * remote kernel neighbor and sync-MAC, then re-originate
+ 			 * as local. The remote install's hold carries over as
+@@ -587,7 +636,7 @@ int zebra_evpn_l3vni_local_neigh_update(struct interface *ifp, struct interface
+ 			else
+ 				zebra_evpn_l3vni_sync_mac_del(n);
+ 			UNSET_FLAG(n->flags, ZEBRA_NEIGH_REMOTE);
+-			if (mac_changed || etag_changed) {
++			if (mac_changed || etag_changed || withdrawn) {
+ 				UNSET_FLAG(n->flags, ZEBRA_NEIGH_ES_PEER_ACTIVE);
+ 				n->rem_seq = 0;
+ 			} else {
+@@ -595,6 +644,16 @@ int zebra_evpn_l3vni_local_neigh_update(struct interface *ifp, struct interface
+ 			}
+ 			if (mac_changed)
+ 				memcpy(&n->emac, macaddr, ETH_ALEN);
++
++			/* A reply to a held copy's probe can be processed after the
++			 * peer's re-advertisement rewrote the entry as remote: write
++			 * back the local entry the kernel reported.
++			 */
++			if (CHECK_FLAG(state, NUD_REACHABLE | NUD_STALE))
++				dplane_local_neigh_add(ifp, ip, macaddr, is_router,
++						       false /* set_static */,
++						       !CHECK_FLAG(state, NUD_REACHABLE),
++						       false /* trigger_probe */);
+ 		} else if (!mac_changed && !etag_changed &&
+ 			   (is_router == !!CHECK_FLAG(n->flags, ZEBRA_NEIGH_ROUTER_FLAG))) {
+ 			n->ifindex = ifp->ifindex;
+@@ -705,6 +764,18 @@ int zebra_evpn_l3vni_local_neigh_del(struct interface *ifp, struct interface *br
+ 	if (ifp && n->ifindex && ifp->ifindex != n->ifindex)
+ 		return 0;
+ 
++	/* The kernel gave up on a held copy: the host did not answer this
++	 * switch's probes. If it answered the peer, the peer's advertisement
++	 * brings the copy back.
++	 */
++	if (zebra_evpn_l3vni_remote_neigh_is_held(n)) {
++		if (IS_ZEBRA_DEBUG_EVPN_MH_L3_NEIGH)
++			zlog_debug("remote L3VNI-neigh hold probe failed ip %pIA mac %pEA L3-VNI %u",
++				   &n->ip, &n->emac, vni);
++		zebra_evpn_l3vni_remote_neigh_teardown(zevpn, n);
++		return 0;
++	}
++
+ 	/* A remote entry is owned by BGP, not the kernel: re-install or hold it. */
+ 	if (CHECK_FLAG(n->flags, ZEBRA_NEIGH_REMOTE)) {
+ 		zebra_evpn_l3vni_remote_neigh_reinstall(vni, n);
+@@ -821,9 +892,15 @@ void zebra_evpn_l3vni_neigh_handoff_bd(vni_t l3vni, vlanid_t vid, struct zebra_e
+ 							     vid);
+ 			zebra_evpn_l3vni_neigh_del_one(zevpn, n);
+ 		} else if (CHECK_FLAG(n->flags, ZEBRA_NEIGH_REMOTE)) {
+-			/* Hold for the peer's RT-2 in case the L2VNI goes away. */
+ 			ifindex_t bond_ifindex = n->sync_mac_ifindex;
+ 
++			/* A held copy has no RT-2 left to wait for. */
++			if (zebra_evpn_l3vni_remote_neigh_is_held(n)) {
++				zebra_evpn_l3vni_remote_neigh_teardown(zevpn, n);
++				continue;
++			}
++
++			/* Hold for the peer's RT-2 in case the L2VNI goes away. */
+ 			zebra_evpn_l3vni_remote_neigh_uninstall(n);
+ 			n->sync_mac_ifindex = bond_ifindex;
+ 			ZEBRA_NEIGH_SET_INACTIVE(n);
+@@ -958,6 +1035,15 @@ static bool zebra_evpn_l3vni_sync_mac_user_cb(struct zebra_neigh *n, void *arg)
+ 	       CHECK_FLAG(n->flags, ZEBRA_NEIGH_REMOTE);
+ }
+ 
++/* Another pin user of arg's host whose sync-MAC is on a different bond. */
++static bool zebra_evpn_l3vni_sync_mac_other_bond_cb(struct zebra_neigh *n, void *arg)
++{
++	const struct zebra_neigh *skip = arg;
++
++	return zebra_evpn_l3vni_sync_mac_user_cb(n, arg) &&
++	       n->sync_mac_ifindex != skip->sync_mac_ifindex;
++}
++
+ /* Find a remote pure-L3 neighbor, other than skip, that holds the static
+  * sync-MAC FDB entry for (mac, vid). All IPs of one host share that entry.
+  */
+@@ -1116,7 +1202,10 @@ static void zebra_evpn_l3vni_remote_neigh_reinstall(vni_t l3vni, struct zebra_ne
+ 		flags |= DPLANE_NTF_ROUTER;
+ 	n->ifindex = svi_ifp->ifindex;
+ 	ZEBRA_NEIGH_SET_ACTIVE(n);
+-	dplane_rem_neigh_add(svi_ifp, &n->ip, &n->emac, flags, false /* was_static */);
++	if (zebra_evpn_l3vni_remote_neigh_is_held(n))
++		zebra_evpn_l3vni_remote_neigh_probe(n, svi_ifp);
++	else
++		dplane_rem_neigh_add(svi_ifp, &n->ip, &n->emac, flags, false /* was_static */);
+ 
+ 	/* The kernel only accepts the sync-MAC while the bond is in the BD. */
+ 	if (n->sync_mac_ifindex)
+@@ -1161,6 +1250,120 @@ static void zebra_evpn_l3vni_remote_neigh_teardown(struct zebra_evpn *zevpn, str
+ 	zebra_evpn_l3_neigh_sync_unref(zevpn);
+ }
+ 
++/* The kernel reached no verdict on a held neighbor within the hold time:
++ * remove the copy, and have the kernel resolve the host afresh so that one
++ * still attached is learned as a local neighbor instead of waiting for its
++ * traffic.
++ */
++static void zebra_evpn_l3vni_remote_neigh_hold_exp_cb(struct event *t)
++{
++	struct zebra_neigh *n = EVENT_ARG(t);
++	struct interface *svi_ifp = NULL;
++	struct ipaddr ip = n->ip;
++
++	if (IS_ZEBRA_NEIGH_ACTIVE(n))
++		svi_ifp = if_lookup_by_index_per_ns(zebra_ns_lookup(NS_DEFAULT), n->ifindex);
++
++	if (IS_ZEBRA_DEBUG_EVPN_MH_L3_NEIGH)
++		zlog_debug("remote L3VNI-neigh hold expired ip %pIA mac %pEA L3-VNI %u", &n->ip,
++			   &n->emac, n->zevpn->vni);
++
++	/* Frees n, and the singleton if this was its last neighbor. */
++	zebra_evpn_l3vni_remote_neigh_teardown(n->zevpn, n);
++
++	if (svi_ifp && if_is_operative(svi_ifp))
++		dplane_neigh_discover(svi_ifp, &ip);
++}
++
++/* Whether a remote pure-L3 neighbor its ES peer withdrew can be held: a hold
++ * time is configured, the copy is installed on its BD's SVI, which is up, and
++ * it is the host's only sync-MAC pin, on a bond still in the BD that is a local
++ * ES whose link is up, so this switch can still deliver to the host.
++ */
++static bool zebra_evpn_l3vni_remote_neigh_can_hold(struct zebra_neigh *n)
++{
++	struct zebra_evpn_access_bd *acc_bd = NULL;
++	struct interface *svi_ifp;
++	struct interface *bond_ifp;
++	struct zebra_if *bond_zif;
++	struct zebra_evpn_es *es;
++
++	if (!zmh_info->l3vni_neigh_hold_time || !IS_ZEBRA_NEIGH_ACTIVE(n) || !n->sync_mac_ifindex)
++		return false;
++
++	svi_ifp = zebra_evpn_l3vni_etag_svi(n->zevpn->vni, n->eth_tag, &acc_bd);
++	if (!svi_ifp || svi_ifp->ifindex != n->ifindex || !if_is_operative(svi_ifp) ||
++	    zebra_evpn_bd_evpn_mode(acc_bd) != ZEBRA_EVPN_BD_MODE_L3VNI_NEIGH)
++		return false;
++
++	/* The kernel keeps one pin per (MAC, VLAN): another IP of the host may
++	 * have moved it to a different bond.
++	 */
++	if (zebra_l3_nidx_walk(n->zevpn, &n->emac, n->eth_tag,
++			       zebra_evpn_l3vni_sync_mac_other_bond_cb, n))
++		return false;
++
++	bond_ifp = if_lookup_by_index_per_ns(zebra_ns_lookup(NS_DEFAULT), n->sync_mac_ifindex);
++	bond_zif = bond_ifp ? bond_ifp->info : NULL;
++	if (!bond_zif || !listnode_lookup(acc_bd->mbr_zifs, bond_zif))
++		return false;
++
++	es = bond_zif->es_info.es;
++	return es && CHECK_FLAG(es->flags, ZEBRA_EVPNES_LOCAL) &&
++	       CHECK_FLAG(es->flags, ZEBRA_EVPNES_OPER_UP) &&
++	       !CHECK_FLAG(es->flags, ZEBRA_EVPNES_BYPASS);
++}
++
++static void zebra_evpn_l3vni_remote_neigh_hold_start(struct zebra_neigh *n)
++{
++	struct interface *svi_ifp;
++
++	if (event_is_scheduled(n->hold_timer))
++		return;
++
++	if (IS_ZEBRA_DEBUG_EVPN_MH_L3_NEIGH)
++		zlog_debug("remote L3VNI-neigh hold start ip %pIA mac %pEA L3-VNI %u for %ds",
++			   &n->ip, &n->emac, n->zevpn->vni, zmh_info->l3vni_neigh_hold_time);
++	event_add_timer(zrouter.master, zebra_evpn_l3vni_remote_neigh_hold_exp_cb, n,
++			zmh_info->l3vni_neigh_hold_time, &n->hold_timer);
++
++	svi_ifp = if_lookup_by_index_per_ns(zebra_ns_lookup(NS_DEFAULT), n->ifindex);
++	if (svi_ifp)
++		zebra_evpn_l3vni_remote_neigh_probe(n, svi_ifp);
++}
++
++static void zebra_evpn_l3vni_held_neigh_release_cb(struct hash_bucket *bucket, void *arg)
++{
++	struct zebra_evpn *zevpn = bucket->data;
++	ifindex_t bond_ifindex = *(ifindex_t *)arg;
++	struct zebra_neigh *n;
++
++	if (!CHECK_FLAG(zevpn->flags, ZEVPN_L3_NEIGH_SYNC))
++		return;
++
++	/* Pin the singleton across the walk, as the flush does. */
++	zevpn->l3_sync_holders++;
++
++	frr_each_safe (zebra_neigh_db, zevpn->neigh_table, n) {
++		if (zebra_evpn_l3vni_remote_neigh_is_held(n) && n->sync_mac_ifindex == bond_ifindex)
++			zebra_evpn_l3vni_remote_neigh_teardown(zevpn, n);
++	}
++
++	zebra_evpn_l3_neigh_sync_unref(zevpn);
++}
++
++/* A local ES link went down or the port stopped being an ES: this switch can no
++ * longer deliver to the held neighbors pinned to it, so remove them.
++ */
++void zebra_evpn_l3vni_held_neigh_release(ifindex_t bond_ifindex)
++{
++	struct zebra_vrf *zvrf = zebra_vrf_get_evpn();
++
++	if (zvrf && zvrf->evpn_table)
++		hash_iterate(zvrf->evpn_table, zebra_evpn_l3vni_held_neigh_release_cb,
++			     &bond_ifindex);
++}
++
+ /*
+  * Install a pure-L3 (no-L2VNI) synced neighbor received as an ESI-matched
+  * label[0]=0 RT-2. There is no L2VNI/zebra_mac: the host MAC lives only on the
+@@ -1239,6 +1442,9 @@ void zebra_evpn_l3vni_remote_neigh_add(vni_t vni, const struct ipaddr *ip,
+ 		/* Existing remote entry: drop the transient hold. */
+ 		zebra_evpn_l3_neigh_sync_unref(zevpn);
+ 
++		/* Re-advertised: the peer claims the host again. */
++		zebra_evpn_l3vni_remote_neigh_hold_stop(n, "re-advertised");
++
+ 		/* An ETAG change moves the kernel neighbor to another SVI. Delete
+ 		 * the old kernel neighbor by its installed SVI ifindex, not by
+ 		 * re-resolving the ETAG's access BD: a service VLAN move can
+@@ -1325,6 +1531,15 @@ void zebra_evpn_l3vni_remote_neigh_add(vni_t vni, const struct ipaddr *ip,
+  * same host is left untouched (a remote withdraw must not delete local state),
+  * and the (MAC, ETAG) must match so a stale withdraw does not delete a newer
+  * entry that reused this IP.
++ *
++ * The peer withdraws when it loses its own neighbor, such as when its link to
++ * the host goes down or its ARP/ND entry is flushed, while the host may still be
++ * behind this switch's link. As an L2VNI ES peer does with its sync neighbors,
++ * keep the copy forwarding while that link is up and have the kernel probe the
++ * host. If it answers here, this switch learns it as a local neighbor and
++ * advertises it; if it answers the peer, the peer's new advertisement refreshes
++ * the copy; if it does not answer, the copy goes. The l3vni-neigh-holdtime
++ * bounds the wait.
+  */
+ void zebra_evpn_l3vni_remote_neigh_del(struct zebra_evpn *zevpn, const struct ipaddr *ip,
+ 				       const struct ethaddr *macaddr, vlanid_t eth_tag)
+@@ -1340,8 +1555,12 @@ void zebra_evpn_l3vni_remote_neigh_del(struct zebra_evpn *zevpn, const struct ip
+ 
+ 	if (CHECK_FLAG(n->flags, ZEBRA_NEIGH_LOCAL))
+ 		UNSET_FLAG(n->flags, ZEBRA_NEIGH_ES_PEER_ACTIVE);
+-	else if (CHECK_FLAG(n->flags, ZEBRA_NEIGH_REMOTE))
+-		zebra_evpn_l3vni_remote_neigh_teardown(zevpn, n);
++	else if (CHECK_FLAG(n->flags, ZEBRA_NEIGH_REMOTE)) {
++		if (zebra_evpn_l3vni_remote_neigh_can_hold(n))
++			zebra_evpn_l3vni_remote_neigh_hold_start(n);
++		else
++			zebra_evpn_l3vni_remote_neigh_teardown(zevpn, n);
++	}
+ }
+ 
+ static void zebra_evpn_neigh_send_add_del_to_client(struct zebra_neigh *n,
+diff --git a/zebra/zebra_evpn_neigh.h b/zebra/zebra_evpn_neigh.h
+index cefb47e0c9..1cbc7892cc 100644
+--- a/zebra/zebra_evpn_neigh.h
++++ b/zebra/zebra_evpn_neigh.h
+@@ -287,7 +287,7 @@ int zebra_evpn_local_neigh_update(struct zebra_evpn *zevpn,
+ 				  bool local_inactive, bool dp_static);
+ int zebra_evpn_l3vni_local_neigh_update(struct interface *ifp, struct interface *br_if,
+ 					const struct ipaddr *ip, const struct ethaddr *macaddr,
+-					bool is_own, bool is_router);
++					uint16_t state, bool is_own, bool is_router);
+ int zebra_evpn_l3vni_local_neigh_del(struct interface *ifp, struct interface *br_if,
+ 				     const struct ipaddr *ip);
+ void zebra_evpn_l3vni_neigh_flush(struct zebra_evpn *zevpn);
+@@ -304,6 +304,7 @@ void zebra_evpn_l3vni_remote_neigh_add(vni_t vni, const struct ipaddr *ip,
+ void zebra_evpn_l3vni_remote_neigh_del(struct zebra_evpn *zevpn, const struct ipaddr *ip,
+ 				       const struct ethaddr *macaddr, vlanid_t eth_tag);
+ void zebra_evpn_l3vni_remote_neigh_reinstall_bd(vni_t l3vni, vlanid_t vid);
++void zebra_evpn_l3vni_held_neigh_release(ifindex_t bond_ifindex);
+ ifindex_t zebra_evpn_l3vni_sync_mac_ifindex(vni_t l3vni, const struct ethaddr *mac, vlanid_t vid);
+ int zebra_evpn_remote_neigh_update(struct zebra_evpn *zevpn, struct interface *ifp,
+ 				   const struct ipaddr *ip, const struct ethaddr *macaddr,
+diff --git a/zebra/zebra_neigh.c b/zebra/zebra_neigh.c
+index 7a1b73a94c..6109ea8038 100644
+--- a/zebra/zebra_neigh.c
++++ b/zebra/zebra_neigh.c
+@@ -267,7 +267,7 @@ void zebra_neigh_l3_replay(void)
+ 		if (!link_if)
+ 			continue;
+ 
+-		zebra_vxlan_l3vni_neigh_replay_entry(ifp, link_if, &n->ip, &n->mac,
++		zebra_vxlan_l3vni_neigh_replay_entry(ifp, link_if, &n->ip, &n->mac, n->neigh_state,
+ 						     CHECK_FLAG(n->flags, ZEBRA_NEIGH_ENT_ROUTER));
+ 	}
+ }
+diff --git a/zebra/zebra_vty.c b/zebra/zebra_vty.c
+index e5df141176..74f473ca53 100644
+--- a/zebra/zebra_vty.c
++++ b/zebra/zebra_vty.c
+@@ -2803,6 +2803,18 @@ DEFPY (evpn_mh_neigh_holdtime,
+ 						   no ? true : false);
+ }
+ 
++DEFPY (evpn_mh_l3vni_neigh_holdtime,
++       evpn_mh_l3vni_neigh_holdtime_cmd,
++       "[no$no] evpn mh l3vni-neigh-holdtime (0-86400)$duration",
++       NO_STR
++       "EVPN\n"
++       "Multihoming\n"
++       "Hold time of a pure-L3 synced neighbor its ES peer withdrew\n"
++       "Duration in seconds\n")
++{
++	return zebra_evpn_mh_l3vni_neigh_holdtime_update(vty, duration, no ? true : false);
++}
++
+ DEFPY (evpn_mh_startup_delay,
+        evpn_mh_startup_delay_cmd,
+        "[no] evpn mh startup-delay(0-3600)$duration",
+@@ -4372,6 +4384,7 @@ void zebra_vty_init(void)
+ 
+ 	install_element(CONFIG_NODE, &evpn_mh_mac_holdtime_cmd);
+ 	install_element(CONFIG_NODE, &evpn_mh_neigh_holdtime_cmd);
++	install_element(CONFIG_NODE, &evpn_mh_l3vni_neigh_holdtime_cmd);
+ 	install_element(CONFIG_NODE, &evpn_mh_startup_delay_cmd);
+ 	install_element(CONFIG_NODE, &evpn_mh_redirect_off_cmd);
+ 
+diff --git a/zebra/zebra_vxlan.c b/zebra/zebra_vxlan.c
+index 3ef8bee3af..0464d048a6 100644
+--- a/zebra/zebra_vxlan.c
++++ b/zebra/zebra_vxlan.c
+@@ -4438,8 +4438,8 @@ int zebra_vxlan_handle_kernel_neigh_update(struct interface *ifp, struct interfa
+ 	 */
+ 	zevpn = zebra_evpn_from_svi(ifp, link_if);
+ 	if (!zevpn)
+-		return zebra_evpn_l3vni_local_neigh_update(ifp, link_if, ip, macaddr, is_own,
+-							   is_router);
++		return zebra_evpn_l3vni_local_neigh_update(ifp, link_if, ip, macaddr, state,
++							   is_own, is_router);
+ 
+ 	if (IS_ZEBRA_DEBUG_VXLAN || IS_ZEBRA_DEBUG_EVPN_MH_NEIGH)
+ 		zlog_debug("Add/Update neighbor %pIA MAC %pEA intf %s(%u) state 0x%x %s%s%s%s-> L2-VNI %u",
+@@ -4467,7 +4467,7 @@ int zebra_vxlan_handle_kernel_neigh_update(struct interface *ifp, struct interfa
+  */
+ void zebra_vxlan_l3vni_neigh_replay_entry(struct interface *ifp, struct interface *link_if,
+ 					  struct ipaddr *ip, struct ethaddr *macaddr,
+-					  bool is_router)
++					  uint16_t state, bool is_router)
+ {
+ 	if (zl3vni_from_svi(ifp, link_if))
+ 		return;
+@@ -4475,7 +4475,7 @@ void zebra_vxlan_l3vni_neigh_replay_entry(struct interface *ifp, struct interfac
+ 	if (zebra_evpn_from_svi(ifp, link_if))
+ 		return;
+ 
+-	zebra_evpn_l3vni_local_neigh_update(ifp, link_if, ip, macaddr, false /* is_own */,
++	zebra_evpn_l3vni_local_neigh_update(ifp, link_if, ip, macaddr, state, false /* is_own */,
+ 					    is_router);
+ }
+ 
+diff --git a/zebra/zebra_vxlan.h b/zebra/zebra_vxlan.h
+index 2c7b9feae0..7a7393f854 100644
+--- a/zebra/zebra_vxlan.h
++++ b/zebra/zebra_vxlan.h
+@@ -166,7 +166,7 @@ extern int zebra_vxlan_handle_kernel_neigh_update(struct interface *ifp, struct
+ 						  bool local_inactive, bool dp_static);
+ extern void zebra_vxlan_l3vni_neigh_replay_entry(struct interface *ifp, struct interface *link_if,
+ 						 struct ipaddr *ip, struct ethaddr *macaddr,
+-						 bool is_router);
++						 uint16_t state, bool is_router);
+ extern int zebra_vxlan_handle_kernel_neigh_del(struct interface *ifp,
+ 				       struct interface *link_if,
+ 				       struct ipaddr *ip);
