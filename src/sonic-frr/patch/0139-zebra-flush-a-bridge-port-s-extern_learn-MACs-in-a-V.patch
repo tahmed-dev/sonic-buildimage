@@ -1,0 +1,166 @@
+From bb839d043135420b855cd4d26bf7d485301bd892 Mon Sep 17 00:00:00 2001
+From: Tamer Ahmed <tamerahmed@microsoft.com>
+Date: Tue, 3 Nov 2026 15:49:39 -0800
+Subject: [PATCH] zebra: flush a bridge port's extern_learn MACs in a VLAN it
+ left
+
+When a bridge port leaves a VLAN but stays in the bridge, the kernel
+removes the entries it learned there and keeps the extern_learn ones,
+and from then on refuses to delete one of them by MAC ("RTM_DELNEIGH
+with unconfigured vlan"). In MAC ext-learn mode every local MAC entry
+zebra, or a dataplane module that learns local MACs, writes is
+extern_learn, so such a port keeps them in that VLAN until it leaves
+the bridge, and zebra's later deletes fail.
+
+When zebra sees a bridge port leave a VLAN in that mode, remove the
+port's extern_learn entries there with a bulk delete, which the kernel
+(5.19 and later) accepts for a VLAN the port is not in: "bridge fdb
+flush dev <port> master vlan <vid> extern_learn". The kernel's
+notifications of the removed entries are filtered like the other ones
+of zebra's own entries.
+
+Sync NLM_F_BULK and NDA_NDM_STATE_MASK/NDA_NDM_FLAGS_MASK from the
+kernel's uapi headers.
+
+Signed-off-by: Tamer Ahmed <tamerahmed@microsoft.com>
+Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>
+---
+ include/linux/neighbour.h |  2 ++
+ include/linux/netlink.h   |  1 +
+ zebra/rt.h                |  2 ++
+ zebra/rt_netlink.c        | 50 +++++++++++++++++++++++++++++++++++++++
+ zebra/rt_socket.c         |  5 ++++
+ zebra/zebra_l2.c          |  7 ++++++
+ 6 files changed, 67 insertions(+)
+
+diff --git a/include/linux/neighbour.h b/include/linux/neighbour.h
+index c6bc5c7848..5b2de332f8 100644
+--- a/include/linux/neighbour.h
++++ b/include/linux/neighbour.h
+@@ -32,6 +32,8 @@ enum {
+ 	NDA_NH_ID,
+ 	NDA_FDB_EXT_ATTRS,
+ 	NDA_EXT_FLAGS,
++	NDA_NDM_STATE_MASK,
++	NDA_NDM_FLAGS_MASK,
+ 	__NDA_MAX
+ };
+ 
+diff --git a/include/linux/netlink.h b/include/linux/netlink.h
+index 750a36be67..9cfe743faf 100644
+--- a/include/linux/netlink.h
++++ b/include/linux/netlink.h
+@@ -72,6 +72,7 @@ struct nlmsghdr {
+ 
+ /* Modifiers to DELETE request */
+ #define NLM_F_NONREC	0x100	/* Do not delete recursively	*/
++#define NLM_F_BULK	0x200	/* Delete multiple objects	*/
+ 
+ /* Flags for ACK message */
+ #define NLM_F_CAPPED	0x100	/* request was capped */
+diff --git a/zebra/rt.h b/zebra/rt.h
+index bec6472b81..7ac83311ca 100644
+--- a/zebra/rt.h
++++ b/zebra/rt.h
+@@ -99,6 +99,8 @@ extern int kernel_del_mac_nh(uint32_t nh_id);
+ extern int kernel_upd_mac_nhg(uint32_t nhg_id, uint32_t nh_cnt,
+ 		struct nh_grp *nh_ids);
+ extern int kernel_del_mac_nhg(uint32_t nhg_id);
++/* Removes the extern_learn FDB entries of a bridge port in a VLAN it left. */
++extern int kernel_flush_vlan_macfdb(const struct interface *ifp, vlanid_t vid);
+ 
+ /*
+  * FDB nexthop and nexthop-group programming does not build a dataplane
+diff --git a/zebra/rt_netlink.c b/zebra/rt_netlink.c
+index 053aef4217..e41922b61e 100644
+--- a/zebra/rt_netlink.c
++++ b/zebra/rt_netlink.c
+@@ -5484,4 +5484,54 @@ int kernel_del_mac_nhg(uint32_t nhg_id)
+ 	return ret;
+ }
+ 
++/*
++ * A bridge port that leaves a VLAN keeps its extern_learn FDB entries there,
++ * and the kernel then refuses to delete one by MAC ("unconfigured vlan"). A
++ * bulk delete (Linux 5.19 and later) has no such check: this one is "bridge fdb
++ * flush dev <port> master vlan <vid> extern_learn".
++ */
++int kernel_flush_vlan_macfdb(const struct interface *ifp, vlanid_t vid)
++{
++	struct {
++		struct nlmsghdr n;
++		struct ndmsg ndm;
++		char buf[64];
++	} req;
++	struct zebra_vrf *zvrf = ifp->vrf->info;
++	struct zebra_ns *zns;
++	uint8_t flags_mask = NTF_EXT_LEARNED;
++	int ret;
++
++	if (!zvrf || !zvrf->zns)
++		return -1;
++	zns = zvrf->zns;
++
++	memset(&req, 0, sizeof(req));
++
++	req.n.nlmsg_len = NLMSG_LENGTH(sizeof(struct ndmsg));
++	req.n.nlmsg_flags = NLM_F_REQUEST | NLM_F_BULK;
++	req.n.nlmsg_type = RTM_DELNEIGH;
++	req.n.nlmsg_pid = zns->netlink_cmd.snl.nl_pid;
++
++	req.ndm.ndm_family = AF_BRIDGE;
++	req.ndm.ndm_ifindex = ifp->ifindex;
++	req.ndm.ndm_flags = NTF_MASTER | NTF_EXT_LEARNED;
++
++	if (!nl_attr_put16(&req.n, sizeof(req), NDA_VLAN, vid) ||
++	    !nl_attr_put(&req.n, sizeof(req), NDA_NDM_FLAGS_MASK, &flags_mask, sizeof(flags_mask)))
++		return -1;
++
++	if (IS_ZEBRA_DEBUG_KERNEL || IS_ZEBRA_DEBUG_VXLAN)
++		zlog_debug("Tx %s bulk family %s IF %s(%u) VLAN %u extern_learn",
++			   nl_msg_type_to_str(RTM_DELNEIGH), nl_family_to_str(AF_BRIDGE), ifp->name,
++			   ifp->ifindex, vid);
++
++	ret = netlink_talk(netlink_talk_filter, &req.n, &zns->netlink_cmd, zns, false, NULL, NULL);
++	if (ret < 0)
++		zlog_warn("%s: could not flush the FDB entries of %s in VLAN %u", __func__,
++			  ifp->name, vid);
++
++	return ret;
++}
++
+ #endif /* HAVE_NETLINK */
+diff --git a/zebra/rt_socket.c b/zebra/rt_socket.c
+index 591cdcd67a..6d3a1fa9df 100644
+--- a/zebra/rt_socket.c
++++ b/zebra/rt_socket.c
+@@ -410,4 +410,9 @@ int kernel_del_mac_nhg(uint32_t nhg_id)
+ 	return 0;
+ }
+ 
++int kernel_flush_vlan_macfdb(const struct interface *ifp, vlanid_t vid)
++{
++	return 0;
++}
++
+ #endif /* !HAVE_NETLINK */
+diff --git a/zebra/zebra_l2.c b/zebra/zebra_l2.c
+index 0fa7353336..4bb665bc8f 100644
+--- a/zebra/zebra_l2.c
++++ b/zebra/zebra_l2.c
+@@ -591,5 +591,12 @@ void zebra_vlan_mbr_re_eval(struct interface *ifp, bitfield_t old_vlan_bitmap)
+ 	/* any bits remaining in the old vlan bitmap are stale references */
+ 	bf_for_each_set_bit(old_vlan_bitmap, vid, IF_VLAN_BITMAP_MAX) {
+ 		zebra_evpn_vl_mbr_deref(vid, zif);
++		/* The kernel keeps the port's extern_learn entries in the VLAN and
++		 * refuses to delete them one by one there. zebra, and a dataplane
++		 * module that learns local MACs, write such entries in this mode.
++		 */
++		if (zebra_mac_ext_learn_mode() && IS_ZEBRA_IF_BRIDGE_SLAVE(ifp) &&
++		    !IS_ZEBRA_IF_VXLAN(ifp))
++			kernel_flush_vlan_macfdb(ifp, vid);
+ 	}
+ }
+-- 
+2.43.0
+

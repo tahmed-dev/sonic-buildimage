@@ -53,12 +53,26 @@
 0130-lib-fix-use-after-free-in-agentx_events_update.patch
 0131-SONiC-ONLY-zebra-Copy-the-VxLAN-encap-data-to-a-nexthop-resolved-through-EVPN.patch
 # sonic-net/sonic-buildimage#30220: EVPN L3 multihoming without an L2VNI, FRR PR #23304
+# [lab] 0132/0133 are a local backport of FRRouting/frr#23304 head 426f4e5eb3 until #30220 is refreshed
 0130-zebra-unify-EVPN-neigh-MAC-linkage-through-ref-deref.patch
 0131-zebra-don-t-map-a-VNI-less-VLAN-on-a-VLAN-aware-brid.patch
 0132-bgpd-zebra-lib-tools-EVPN-L3-multihoming-without-an-.patch
 0133-tests-add-EVPN-L3MH-no-L2VNI-topotest.patch
+# sonic-net/sonic-buildimage#30585: EVPN bridge-port protection, FRR PR #24071
+0134-bgpd-zebra-lib-EVPN-bridge-port-protection.patch
+0135-tests-add-EVPN-bridge-port-protection-topotest.patch
 # [lab] parts 2, 3 and 5
-0134-zebra-track-the-FPM-generation-on-locally-learned-MACs.patch
-0135-zebra-notify-dataplane-modules-of-FDB-nexthop-group-p.patch
-0136-SONiC-ONLY-dplane-fpm-sonic-add-app-db-deps.patch
-0137-zebra-probe-a-host-before-dropping-its-withdrawn-pure-L3-sync.patch
+0136-zebra-track-the-FPM-generation-on-locally-learned-MACs.patch
+0137-zebra-notify-dataplane-modules-of-FDB-nexthop-group-p.patch
+0138-SONiC-ONLY-dplane-fpm-sonic-add-app-db-deps.patch
+0139-zebra-probe-a-host-before-dropping-its-withdrawn-pure-L3-sync.patch
+# [lab] dropped from sonic-net/sonic-buildimage#29312 until #30220 is merged: the module marks its own MAC writes
+0140-zebra-let-a-dataplane-module-mark-the-local-MACs-it-.patch
+# FPM mode: flush the extern_learn MACs of a port that leaves a VLAN (lab prototype)
+0141-zebra-flush-a-bridge-port-s-extern_learn-MACs-in-a-V.patch
+# Pure-L3 EVPN-MH: tell dataplane modules the ES peers and their router MAC (lab)
+0142-bgpd-zebra-give-dataplane-modules-the-peers-of-a-pur.patch
+# [lab] sonic-net/sonic-buildimage#30585: the es-vrf show crashed bgpd on the default VRF
+0143-bgpd-name-the-default-VRF-in-the-bridge-port-protect.patch
+# sonic-net/sonic-buildimage#30726: clear a sync MAC's static flag when its L2VNI is removed (its 0130; its module change is not needed with 0140)
+0144-zebra-clear-a-sync-MAC-s-static-flag-when-its-L2VNI-.patch
