@@ -70,6 +70,12 @@ dualtor_cable_types = ["active-active", "active-standby"]
 # Default Virtual Network Index (VNI)
 vni_default = 8000
 
+# Pure-L3 EVPN multihoming devices; the minigraph SubType is copied to DEVICE_METADATA
+L3_EVPN_MH_SUBTYPE = 'L3EvpnMH'
+# L3VNI used when the DPG has no VNI element, and the VLAN it is mapped to
+L3_EVPN_MH_VNI_DEFAULT = 4000
+L3_EVPN_MH_VLAN_ID = 4000
+
 # Defination of custom acl table types
 acl_table_type_defination = {
     'BMCDATA': {
@@ -1806,6 +1812,84 @@ def parse_default_vxlan_decap(results, vni, lo_intfs):
         'vni': vni
     }}
 
+def parse_dpg_vni(root, hname):
+    """ Return the VNI element of the device's DPG, or None if it is absent or not a valid VNI """
+    dpg = root.find(str(QName(ns, "DpgDec")))
+    if dpg is None:
+        return None
+    for child in dpg:
+        hostname = child.find(str(QName(ns, "Hostname")))
+        if hostname is None or hostname.text is None or hostname.text.lower() != hname.lower():
+            continue
+        vni_element = child.find(str(QName(ns, "VNI")))
+        if vni_element is None:
+            return None
+        vni = (vni_element.text or '').strip()
+        if vni.isdigit() and 0 < int(vni) <= 0xffffff:
+            return int(vni)
+        print("Warning: ignore VNI '%s', it is not a valid VNI" % vni_element.text, file=sys.stderr)
+        return None
+    return None
+
+def get_l3_evpn_mh_mac(prefix, vni):
+    """ Build a locally administered MAC from a three-octet prefix and the 24-bit VNI """
+    return '%s:%02x:%02x:%02x' % (prefix, (vni >> 16) & 0xff, (vni >> 8) & 0xff, vni & 0xff)
+
+# Pure-L3 EVPN multihoming: VXLAN tunnel, L3VNI, Ethernet Segments and anycast gateway
+def parse_l3_evpn_mh(results, vni):
+    lo_addr = None
+    for intf in results['LOOPBACK_INTERFACE']:
+        if is_ip_prefix_in_key(intf) and intf[0] == 'Loopback0':
+            lo_network = ipaddress.ip_network(UNICODE_TYPE(intf[1]), False)
+            if lo_network.version == 4:
+                lo_addr = str(lo_network.network_address)
+                break
+    if lo_addr is None:
+        print("Warning: skip the %s configuration, Loopback0 has no IPv4 address" % L3_EVPN_MH_SUBTYPE, file=sys.stderr)
+        return
+
+    vtep = 'vtep'
+    results.setdefault('VXLAN_TUNNEL', {})[vtep] = {'src_ip': lo_addr}
+    results['VXLAN_EVPN_NVO'] = {'nvo': {'source_vtep': vtep}}
+
+    # The default VRF's L3VNI, carried over its own VLAN
+    l3vni_vlan = 'Vlan%d' % L3_EVPN_MH_VLAN_ID
+    if l3vni_vlan in results['VLAN']:
+        print("Warning: skip the %s L3VNI, %s is already in the minigraph" % (L3_EVPN_MH_SUBTYPE, l3vni_vlan), file=sys.stderr)
+    else:
+        results['VLAN'][l3vni_vlan] = {'vlanid': str(L3_EVPN_MH_VLAN_ID)}
+        results['VXLAN_TUNNEL_MAP'] = {(vtep, 'map_%d_%s' % (vni, l3vni_vlan)): {
+            'vlan': l3vni_vlan,
+            'vni': str(vni)
+        }}
+        results['VRF'] = {'default': {'vni': str(vni)}}
+
+    # Every PortChannel in a VLAN is a server Ethernet Segment. The peers share the
+    # VNI and number their server PortChannels alike, so they build the same ESI.
+    system_mac = get_l3_evpn_mh_mac('02:00:00', vni)
+    es_vlans = set()
+    for (vlan, member) in results['VLAN_MEMBER']:
+        if member not in results['PORTCHANNEL']:
+            continue
+        results.setdefault('EVPN_ETHERNET_SEGMENT', {})[member] = {
+            'type': 'TYPE_3_MAC_BASED',
+            'esi': 'AUTO'
+        }
+        results['PORTCHANNEL'][member]['system_mac'] = system_mac
+        results['PORTCHANNEL'][member]['fast_rate'] = 'true'
+        es_vlans.add(vlan)
+
+    # The peers answer for the server VLAN gateway with the same MAC
+    sag_vlans = [vlan for vlan in es_vlans if vlan in results['VLAN_INTERFACE']]
+    if sag_vlans:
+        results['SAG'] = {'GLOBAL': {'gateway_mac': get_l3_evpn_mh_mac('02:00:01', vni)}}
+    for vlan in sag_vlans:
+        results['VLAN_INTERFACE'][vlan].update({
+            'static_anycast_gateway': 'true',
+            'proxy_arp': 'enabled',
+            'grat_arp': 'enabled'
+        })
+
 ###############################################################################
 #
 # Post-processing functions
@@ -2205,6 +2289,8 @@ def parse_xml(filename, platform=None, port_config_file=None, asic_name=None, hw
             results['DEVICE_METADATA']['localhost']['subtype'] = 'DownstreamLC'
         else:
             results['DEVICE_METADATA']['localhost']['subtype'] = 'Supervisor'
+    elif current_device and current_device.get('subtype') == L3_EVPN_MH_SUBTYPE:
+        results['DEVICE_METADATA']['localhost']['subtype'] = L3_EVPN_MH_SUBTYPE
 
     if asic_name is not None:
         results['DEVICE_METADATA']['localhost']['asic_name'] =  asic_name
@@ -2742,6 +2828,10 @@ def parse_xml(filename, platform=None, port_config_file=None, asic_name=None, hw
     # Special parsing for spine chassis frontend routers
     if current_device and current_device['type'] == spine_chassis_frontend_role:
         parse_spine_chassis_fe(results, vni, lo_intfs, phyport_intfs, pc_intfs, pc_members, devices)
+
+    if results['DEVICE_METADATA']['localhost'].get('subtype') == L3_EVPN_MH_SUBTYPE:
+        l3vni = parse_dpg_vni(root, asic_hostname if asic_hostname else hostname)
+        parse_l3_evpn_mh(results, l3vni if l3vni is not None else L3_EVPN_MH_VNI_DEFAULT)
 
     # Enable console management feature for console switch. Leave it out for a
     # BMC, so the platform default from init_cfg.json is not overridden.
