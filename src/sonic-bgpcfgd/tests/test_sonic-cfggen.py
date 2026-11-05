@@ -140,6 +140,13 @@ def test_zebra_interfaces():
              "zebra/interfaces.json",
              "zebra/interfaces.conf")
 
+def test_zebra_interfaces_evpn_mh_timers():
+    """Only the EVPN_MH_GLOBAL timers that are set are rendered; zebra keeps its default for the rest"""
+    run_test("zebra.interfaces.conf.j2 with EVPN multihoming timers",
+             "zebra/zebra.interfaces.conf.j2",
+             "zebra/interfaces_evpn_mh.json",
+             "zebra/interfaces_evpn_mh.conf")
+
 def test_zebra_interfaces_public_cloudtype():
     """For cloudtype=Public, IPv4 NHT resolve-via-default is explicitly disabled
     ('no ip nht resolve-via-default') rather than omitted, since FRR's zebra

@@ -2,7 +2,7 @@ from unittest.mock import MagicMock
 
 from bgpcfgd.directory import Directory
 from bgpcfgd.template import TemplateFabric
-from bgpcfgd.managers_evpn_mh import EvpnMhEsMgr
+from bgpcfgd.managers_evpn_mh import EvpnMhEsMgr, EvpnMhGlobalMgr
 
 
 def constructor(port_channels=None):
@@ -195,3 +195,68 @@ def test_a_deleted_segment_is_not_reapplied():
     mgr.directory.put("CONFIG_DB", "PORTCHANNEL", "PortChannel121",
                       {"system_mac": "02:00:00:00:01:99"})
     assert pushed == []
+
+
+def global_constructor():
+    common_objs = {
+        'directory': Directory(),
+        'cfg_mgr':   MagicMock(),
+        'tf':        TemplateFabric(),
+        'constants': {},
+    }
+    return EvpnMhGlobalMgr(common_objs, "CONFIG_DB", "EVPN_MH_GLOBAL")
+
+
+TIMERS = {"mac_holdtime": "5", "neigh_holdtime": "6", "startup_delay": "30"}
+
+
+def test_timers_are_pushed_to_zebra():
+    mgr = global_constructor()
+    op_test(mgr, 'SET', ("default", TIMERS),
+            expected_cmds=["evpn mh mac-holdtime 5",
+                           "evpn mh neigh-holdtime 6",
+                           "evpn mh startup-delay 30"])
+
+
+def test_only_changed_timers_are_pushed():
+    mgr = global_constructor()
+    op_test(mgr, 'SET', ("default", TIMERS),
+            expected_cmds=["evpn mh mac-holdtime 5",
+                           "evpn mh neigh-holdtime 6",
+                           "evpn mh startup-delay 30"])
+    op_test(mgr, 'SET', ("default", TIMERS), expected_cmds=None)
+    op_test(mgr, 'SET', ("default", dict(TIMERS, mac_holdtime="60")),
+            expected_cmds=["evpn mh mac-holdtime 60"])
+
+
+def test_a_removed_timer_goes_back_to_the_zebra_default():
+    mgr = global_constructor()
+    op_test(mgr, 'SET', ("default", TIMERS),
+            expected_cmds=["evpn mh mac-holdtime 5",
+                           "evpn mh neigh-holdtime 6",
+                           "evpn mh startup-delay 30"])
+    op_test(mgr, 'SET', ("default", {"mac_holdtime": "5"}),
+            expected_cmds=["no evpn mh neigh-holdtime 6",
+                           "no evpn mh startup-delay 30"])
+
+
+def test_deleting_the_entry_resets_every_timer():
+    mgr = global_constructor()
+    op_test(mgr, 'SET', ("default", {"startup_delay": "30"}),
+            expected_cmds=["evpn mh startup-delay 30"])
+    op_test(mgr, 'DEL', ("default",), expected_cmds=["no evpn mh startup-delay 30"])
+    op_test(mgr, 'DEL', ("default",), expected_cmds=None)
+
+
+def test_an_invalid_timer_is_ignored():
+    mgr = global_constructor()
+    op_test(mgr, 'SET', ("default", {"startup_delay": "30"}),
+            expected_cmds=["evpn mh startup-delay 30"])
+    op_test(mgr, 'SET', ("default", {"startup_delay": "soon", "mac_holdtime": "5"}),
+            expected_cmds=["evpn mh mac-holdtime 5"])
+
+
+def test_keys_other_than_default_are_ignored():
+    mgr = global_constructor()
+    op_test(mgr, 'SET', ("other", TIMERS), expected_cmds=None)
+    op_test(mgr, 'DEL', ("other",), expected_cmds=None)

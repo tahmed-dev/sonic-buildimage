@@ -20,6 +20,17 @@ exit
 {%  endif %}
 {% endblock vrf %}
 !
+{% block evpn_mh %}
+{% if EVPN_MH_GLOBAL is defined and 'default' in EVPN_MH_GLOBAL %}
+! EVPN multihoming timers, the same commands bgpcfgd pushes when EVPN_MH_GLOBAL changes
+{%  for (field, cmd) in [('mac_holdtime', 'mac-holdtime'), ('neigh_holdtime', 'neigh-holdtime'), ('startup_delay', 'startup-delay')] %}
+{%   if EVPN_MH_GLOBAL['default'][field] is defined %}
+evpn mh {{ cmd }} {{ EVPN_MH_GLOBAL['default'][field] }}
+{%   endif %}
+{%  endfor %}
+!
+{% endif %}
+{% endblock evpn_mh %}
 {% block interfaces %}
 {% if (DEVICE_METADATA is defined and 'localhost' in DEVICE_METADATA and (DEVICE_METADATA['localhost'].get('cloudtype') or '').lower() == 'public') %}
 ! Disable nht through default route for public cloudtype devices

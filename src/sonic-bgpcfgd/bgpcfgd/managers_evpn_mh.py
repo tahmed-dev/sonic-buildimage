@@ -121,3 +121,70 @@ class EvpnMhEsMgr(Manager):
             "no evpn mh es-id",
         ])
         log_debug("EvpnMhEsMgr:: removed Ethernet Segment from %s" % interface_name)
+
+
+EVPN_MH_GLOBAL_TIMERS = (
+    ("mac_holdtime", "evpn mh mac-holdtime"),
+    ("neigh_holdtime", "evpn mh neigh-holdtime"),
+    ("startup_delay", "evpn mh startup-delay"),
+)
+
+
+class EvpnMhGlobalMgr(Manager):
+    """ This class pushes the EVPN multihoming timers in EVPN_MH_GLOBAL|default to zebra.
+
+    zebra.conf is rendered with the timers CONFIG_DB has when the container
+    starts; this manager applies later changes. A timer removed from CONFIG_DB
+    goes back to zebra's default.
+    """
+    def __init__(self, common_objs, db, table):
+        """
+        Initialize the object
+        :param common_objs: common object dictionary
+        :param db: name of the db
+        :param table: name of the table in the db
+        """
+        super(EvpnMhGlobalMgr, self).__init__(
+            common_objs,
+            [],
+            db,
+            table,
+        )
+        self.timers = {}
+
+    def set_handler(self, key, data):
+        if key != "default":
+            log_err("EvpnMhGlobalMgr:: ignore %s, only default is supported" % key)
+            return True
+
+        cmds = []
+        for field, cmd in EVPN_MH_GLOBAL_TIMERS:
+            value = data.get(field)
+            if value is not None and not value.isdigit():
+                log_err("EvpnMhGlobalMgr:: ignore %s '%s', it is not a number" % (field, value))
+                continue
+            old_value = self.timers.get(field)
+            if value == old_value:
+                continue
+            if value is None:
+                cmds.append("no %s %s" % (cmd, old_value))
+                del self.timers[field]
+            else:
+                cmds.append("%s %s" % (cmd, value))
+                self.timers[field] = value
+
+        if cmds:
+            self.cfg_mgr.push_list(cmds)
+            log_debug("EvpnMhGlobalMgr:: updated EVPN multihoming timers: %s" % cmds)
+        return True
+
+    def del_handler(self, key):
+        if key != "default":
+            return
+
+        cmds = ["no %s %s" % (cmd, self.timers[field])
+                for field, cmd in EVPN_MH_GLOBAL_TIMERS if field in self.timers]
+        self.timers = {}
+        if cmds:
+            self.cfg_mgr.push_list(cmds)
+            log_debug("EvpnMhGlobalMgr:: reset EVPN multihoming timers: %s" % cmds)

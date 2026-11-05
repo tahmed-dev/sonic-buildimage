@@ -1,0 +1,14 @@
+{
+    "EVPN_MH_GLOBAL": {
+        "default": {
+            "mac_holdtime": "5",
+            "startup_delay": "30"
+        }
+    },
+    "INTERFACE": {
+        "Ethernet0|10.20.30.40/24": {}
+    },
+    "PORTCHANNEL": {
+        "PortChannel10": {}
+    }
+}
