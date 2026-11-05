@@ -2297,6 +2297,13 @@ def parse_xml(filename, platform=None, port_config_file=None, asic_name=None, hw
     if rack_mgmt_map is not None:
         results['DEVICE_METADATA']['localhost']['rack_mgmt_map'] = rack_mgmt_map
 
+    # FRR's use of kernel nexthop objects, which the deployment's minigraph sets per device role
+    zebra_nexthop = get_device_properties(root, hostname).get('ZebraNexthop')
+    if zebra_nexthop in ('enabled', 'disabled'):
+        results['DEVICE_METADATA']['localhost']['zebra_nexthop'] = zebra_nexthop
+    elif zebra_nexthop is not None:
+        print("Warning: ignore ZebraNexthop '%s', it is not enabled or disabled" % zebra_nexthop, file=sys.stderr)
+
     cluster = [devices[key] for key in devices if key.lower() == hostname.lower()][0].get('cluster', "")
     if cluster:
         results['DEVICE_METADATA']['localhost']['cluster'] = cluster
