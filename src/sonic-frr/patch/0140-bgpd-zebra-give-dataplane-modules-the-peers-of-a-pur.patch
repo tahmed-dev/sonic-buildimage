@@ -1,0 +1,680 @@
+From af047f528b1cecb511537bc0acf50d6e76b88146 Mon Sep 17 00:00:00 2001
+From: Tamer Ahmed <tamerahmed@microsoft.com>
+Date: Thu, 5 Nov 2026 13:12:24 -0800
+Subject: [PATCH] bgpd, zebra: give dataplane modules the peers of a pure-L3 ES
+
+In pure-L3 multihoming (advertise-all-vni l3vni-neigh) an Ethernet
+Segment has no EVI, so only its ES route (type-4) names the peers that
+attach the same hosts. A dataplane that loses a host's local link can
+route the host's traffic to one of those peers over the L3VNI, but it
+needs each peer's VTEP and router MAC to do so, and nothing tells it
+either: bgpd hands zebra only the VTEPs of active EVIs, and the ESR
+carries no router MAC.
+
+In pure-L3 mode bgpd now puts the router MAC of the EVPN instance's
+L3VNI, the one its pure-L3 RT-2s carry, on its ES routes, keeps the one
+each peer's ESR carries, and sends zebra the peers of each local ES in
+a new ZEBRA_EVPN_ES_PEERS message, the whole list every time it
+changes. It refreshes its ESRs when the mode, the L3VNI or its router
+MAC changes, and resends the list when zebra adds a local ES.
+
+zebra keeps the list on the local ES, shows it in "show evpn es detail"
+and hands it to dataplane modules through the new
+zebra_evpn_es_peers_update hook, and with no peers when the ES stops
+being local, while es->zif still names its interface. Nothing else in
+zebra uses it, so DF election, nexthop groups and routes are unchanged.
+
+kernel_netlink.h reserves RTM_FPM_ADD/DEL_EVPN_ES_PEERS (150/151) and
+their attributes for the FPM message that carries the list to SONiC.
+
+Signed-off-by: Tamer Ahmed <tamerahmed@microsoft.com>
+---
+ bgpd/bgp_evpn.c        |   8 +++
+ bgpd/bgp_evpn_mh.c     | 139 ++++++++++++++++++++++++++++++++++++++---
+ bgpd/bgp_evpn_mh.h     |   4 ++
+ bgpd/bgp_evpn_vty.c    |   5 ++
+ lib/log.c              |   3 +-
+ lib/zclient.h          |   1 +
+ zebra/kernel_netlink.h |  24 ++++++-
+ zebra/zapi_msg.c       |   1 +
+ zebra/zebra_evpn_mh.c  | 102 ++++++++++++++++++++++++++++++
+ zebra/zebra_evpn_mh.h  |  18 ++++++
+ 10 files changed, 294 insertions(+), 11 deletions(-)
+
+diff --git a/bgpd/bgp_evpn.c b/bgpd/bgp_evpn.c
+index 80d9a7f0ba..2a5970af16 100644
+--- a/bgpd/bgp_evpn.c
++++ b/bgpd/bgp_evpn.c
+@@ -8163,6 +8163,10 @@ int bgp_evpn_local_l3vni_add(vni_t l3vni, vrf_id_t vrf_id,
+ 	 * vrf */
+ 	install_routes_for_vrf(bgp_vrf);
+ 
++	/* The ESRs carry this L3VNI's router MAC in pure-L3 multihoming. */
++	if (bgp_vrf == bgp_get_evpn())
++		bgp_evpn_es_peer_rmac_refresh();
++
+ 	return 0;
+ }
+ 
+@@ -8249,6 +8253,10 @@ int bgp_evpn_local_l3vni_del(vni_t l3vni, vrf_id_t vrf_id)
+ 
+ 	UNSET_FLAG(bgp_vrf->vrf_flags, BGP_VRF_L3VNI_PREFIX_ROUTES_ONLY);
+ 
++	/* The ESRs no longer have a router MAC to carry. */
++	if (bgp_vrf == bgp_get_evpn())
++		bgp_evpn_es_peer_rmac_refresh();
++
+ 	/* Delete the instance if it was autocreated */
+ 	if (CHECK_FLAG(bgp_vrf->vrf_flags, BGP_VRF_AUTO))
+ 		bgp_delete(bgp_vrf);
+diff --git a/bgpd/bgp_evpn_mh.c b/bgpd/bgp_evpn_mh.c
+index b6208bb83a..66e99c4a4b 100644
+--- a/bgpd/bgp_evpn_mh.c
++++ b/bgpd/bgp_evpn_mh.c
+@@ -114,7 +114,7 @@ static void bgp_evpn_local_type1_evi_route_del(struct bgp *bgp,
+ static struct bgp_evpn_es_vtep *
+ bgp_evpn_es_vtep_add(struct bgp *bgp, struct bgp_evpn_es *es,
+ 		     struct ipaddr vtep_ip, bool esr, uint8_t df_alg,
+-		     uint16_t df_pref, int *zret);
++		     uint16_t df_pref, const struct ethaddr *rmac, int *zret);
+ static enum zclient_send_status bgp_evpn_es_vtep_del(struct bgp *bgp,
+ 						     struct bgp_evpn_es *es,
+ 						     struct ipaddr vtep_ip,
+@@ -193,11 +193,13 @@ static int bgp_evpn_es_route_select_install(struct bgp *bgp,
+ 	    && !bgp_addpath_is_addpath_used(&bgp->tx_addpath, afi, safi)) {
+ 		if (bgp_zebra_has_route_changed(old_select)) {
+ 			struct ipaddr vtep_ip = {};
++			struct ethaddr rmac = {};
+ 
+ 			bgp_evpn_mh_get_vtep_ip(old_select->attr, &vtep_ip);
++			bgp_attr_rmac(old_select->attr, &rmac);
+ 			bgp_evpn_es_vtep_add(bgp, es, vtep_ip, true /*esr*/,
+ 					     old_select->attr->df_alg, old_select->attr->df_pref,
+-					     &zret);
++					     &rmac, &zret);
+ 		}
+ 		UNSET_FLAG(old_select->flags, BGP_PATH_MULTIPATH_CHG);
+ 		bgp_zebra_clear_route_change_flags(dest);
+@@ -225,10 +227,12 @@ static int bgp_evpn_es_route_select_install(struct bgp *bgp,
+ 	if (new_select && new_select->type == ZEBRA_ROUTE_BGP
+ 			&& new_select->sub_type == BGP_ROUTE_IMPORTED) {
+ 		struct ipaddr vtep_ip = {};
++		struct ethaddr rmac = {};
+ 
+ 		bgp_evpn_mh_get_vtep_ip(new_select->attr, &vtep_ip);
++		bgp_attr_rmac(new_select->attr, &rmac);
+ 		bgp_evpn_es_vtep_add(bgp, es, vtep_ip, true /*esr */, new_select->attr->df_alg,
+-				     new_select->attr->df_pref, &zret);
++				     new_select->attr->df_pref, &rmac, &zret);
+ 	} else {
+ 		if (old_select && old_select->type == ZEBRA_ROUTE_BGP &&
+ 		    old_select->sub_type == BGP_ROUTE_IMPORTED) {
+@@ -714,6 +718,23 @@ int delete_global_ead_evi_routes(struct bgp *bgp, struct bgpevpn *vpn)
+  * used by default.
+  * Reference: draft-ietf-bess-evpn-pref-df
+  */
++/* In pure-L3 multihoming (advertise-all-vni l3vni-neigh) an ES has no EVI, so
++ * no route but the ESR names its peers. The ESR then also carries the router
++ * MAC of the EVPN instance's L3VNI, which a dataplane needs to route a host
++ * to a peer over the L3VNI while the host's local link is down.
++ */
++static bool bgp_evpn_es_peer_rmac(struct ethaddr *rmac)
++{
++	struct bgp *bgp_evpn = bgp_get_evpn();
++
++	if (!bgp_evpn || !bgp_evpn->advertise_l3vni_neigh || !bgp_evpn->l3vni ||
++	    is_zero_mac(&bgp_evpn->rmac))
++		return false;
++
++	memcpy(rmac, &bgp_evpn->rmac, sizeof(*rmac));
++	return true;
++}
++
+ /* Build extended community for EVPN ES (type-4) route */
+ static void bgp_evpn_type4_route_extcomm_build(struct bgp_evpn_es *es,
+ 		struct attr *attr)
+@@ -726,6 +747,7 @@ static void bgp_evpn_type4_route_extcomm_build(struct bgp_evpn_es *es,
+ 	struct ecommunity_val eval_df;
+ 	bgp_encap_types tnl_type;
+ 	struct ethaddr mac;
++	struct ethaddr rmac;
+ 
+ 	/* Encap */
+ 	tnl_type = BGP_ENCAP_TYPE_VXLAN;
+@@ -756,6 +778,9 @@ static void bgp_evpn_type4_route_extcomm_build(struct bgp_evpn_es *es,
+ 	bgp_attr_set_ecommunity(
+ 		attr,
+ 		ecommunity_merge(bgp_attr_get_ecommunity(attr), &ecom_df));
++
++	if (bgp_evpn_es_peer_rmac(&rmac))
++		bgp_add_routermac_ecom(attr, &rmac);
+ }
+ 
+ /* Create or update local type-4 route */
+@@ -1607,13 +1632,59 @@ static enum zclient_send_status bgp_evpn_es_vtep_re_eval_active(
+ 	return ret;
+ }
+ 
++/* Send zebra the peers of a local ES that put their router MAC on their ESR,
++ * the whole list each time; zebra hands it to the dataplane modules.
++ */
++static void bgp_evpn_es_peers_zsend(struct bgp_evpn_es *es)
++{
++	struct bgp *bgp = bgp_get_evpn();
++	struct bgp_evpn_es_vtep *es_vtep;
++	struct listnode *node;
++	struct stream *s;
++	size_t cnt_pos;
++	uint32_t cnt = 0;
++
++	if (!bgp || !CHECK_FLAG(es->flags, BGP_EVPNES_LOCAL))
++		return;
++
++	if (!bgp_zclient || bgp_zclient->sock < 0 || !IS_BGP_INST_KNOWN_TO_ZEBRA(bgp))
++		return;
++
++	s = bgp_zclient->obuf;
++	stream_reset(s);
++
++	zclient_create_header(s, ZEBRA_EVPN_ES_PEERS, bgp->vrf_id);
++	stream_put(s, &es->esi, sizeof(esi_t));
++	cnt_pos = stream_get_endp(s);
++	stream_putl(s, 0);
++	for (ALL_LIST_ELEMENTS_RO(es->es_vtep_list, node, es_vtep)) {
++		if (!CHECK_FLAG(es_vtep->flags, BGP_EVPNES_VTEP_ESR) || is_zero_mac(&es_vtep->rmac))
++			continue;
++		if (cnt == ES_VTEP_MAX_CNT)
++			break;
++		stream_put_ipaddr(s, &es_vtep->vtep_ip);
++		stream_put(s, &es_vtep->rmac, ETH_ALEN);
++		cnt++;
++	}
++	stream_putl_at(s, cnt_pos, cnt);
++
++	stream_putw_at(s, 0, stream_get_endp(s));
++
++	if (BGP_DEBUG(evpn_mh, EVPN_MH_ES))
++		zlog_debug("Tx ES peers %s: %u", es->esi_str, cnt);
++
++	zclient_send_message(bgp_zclient);
++}
++
+ static struct bgp_evpn_es_vtep *
+ bgp_evpn_es_vtep_add(struct bgp *bgp, struct bgp_evpn_es *es,
+ 		     struct ipaddr vtep_ip, bool esr, uint8_t df_alg,
+-		     uint16_t df_pref, int *zret)
++		     uint16_t df_pref, const struct ethaddr *rmac, int *zret)
+ {
+ 	struct bgp_evpn_es_vtep *es_vtep;
+ 	bool param_change = false;
++	bool peer_change = false;
++	struct ethaddr no_rmac = {};
+ 
+ 	es_vtep = bgp_evpn_es_vtep_find(es, vtep_ip);
+ 
+@@ -1632,12 +1703,21 @@ bgp_evpn_es_vtep_add(struct bgp *bgp, struct bgp_evpn_es *es,
+ 			es_vtep->df_pref = df_pref;
+ 			es_vtep->df_alg = df_alg;
+ 		}
++		if (!rmac)
++			rmac = &no_rmac;
++		if (memcmp(&es_vtep->rmac, rmac, sizeof(es_vtep->rmac))) {
++			memcpy(&es_vtep->rmac, rmac, sizeof(es_vtep->rmac));
++			peer_change = true;
++		}
+ 	} else {
+ 		++es_vtep->evi_cnt;
+ 	}
+ 
+ 	*zret = bgp_evpn_es_vtep_re_eval_active(bgp, es_vtep, param_change);
+ 
++	if (peer_change)
++		bgp_evpn_es_peers_zsend(es);
++
+ 	return es_vtep;
+ }
+ 
+@@ -1645,7 +1725,9 @@ static enum zclient_send_status
+ bgp_evpn_es_vtep_do_del(struct bgp *bgp, struct bgp_evpn_es_vtep *es_vtep,
+ 			bool esr)
+ {
++	struct bgp_evpn_es *es = es_vtep->es;
+ 	bool param_change = false;
++	bool peer_change = false;
+ 	enum zclient_send_status ret = ZCLIENT_SEND_SUCCESS;
+ 
+ 	if (BGP_DEBUG(evpn_mh, EVPN_MH_ES))
+@@ -1658,6 +1740,10 @@ bgp_evpn_es_vtep_do_del(struct bgp *bgp, struct bgp_evpn_es_vtep *es_vtep,
+ 			es_vtep->df_pref = 0;
+ 			es_vtep->df_alg = 0;
+ 		}
++		if (!is_zero_mac(&es_vtep->rmac)) {
++			memset(&es_vtep->rmac, 0, sizeof(es_vtep->rmac));
++			peer_change = true;
++		}
+ 	} else {
+ 		if (es_vtep->evi_cnt)
+ 			--es_vtep->evi_cnt;
+@@ -1666,6 +1752,9 @@ bgp_evpn_es_vtep_do_del(struct bgp *bgp, struct bgp_evpn_es_vtep *es_vtep,
+ 	ret = bgp_evpn_es_vtep_re_eval_active(bgp, es_vtep, param_change);
+ 	bgp_evpn_es_vtep_free(es_vtep);
+ 
++	if (peer_change)
++		bgp_evpn_es_peers_zsend(es);
++
+ 	return ret;
+ }
+ 
+@@ -2582,6 +2671,9 @@ int bgp_evpn_local_es_add(struct bgp *bgp, esi_t *esi, struct ipaddr originator_
+ 		bgp_evpn_type4_remote_routes_import(bgp, es,
+ 				true /* install */);
+ 
++	/* Zebra may know the ES only now; it compares and drops a repeat. */
++	bgp_evpn_es_peers_zsend(es);
++
+ 	/* create and advertise EAD-EVI routes for the ES -
+ 	 * XXX - till an ES-EVI reference is created there is really nothing to
+ 	 * advertise
+@@ -2602,6 +2694,30 @@ int bgp_evpn_local_es_add(struct bgp *bgp, esi_t *esi, struct ipaddr originator_
+ 	return 0;
+ }
+ 
++/* Update the active local ESRs after the router MAC they carry changed: pure-L3
++ * multihoming was turned on or off, or the L3VNI or its MAC changed.
++ */
++void bgp_evpn_es_peer_rmac_refresh(void)
++{
++	struct bgp *bgp = bgp_get_evpn();
++	struct bgp_evpn_es *es;
++	struct listnode *node;
++	struct prefix_evpn p;
++
++	if (!bgp || !bgp_mh_info)
++		return;
++
++	for (ALL_LIST_ELEMENTS_RO(bgp_mh_info->local_es_list, node, es)) {
++		if (!bgp_evpn_local_es_is_active(es))
++			continue;
++
++		build_evpn_type4_prefix(&p, &es->esi, es->originator_ip);
++		if (bgp_evpn_type4_route_update(bgp, es, &p))
++			flog_err(EC_BGP_EVPN_ROUTE_CREATE, "%u: Type4 route update failure for ESI %s",
++				 bgp->vrf_id, es->esi_str);
++	}
++}
++
+ static void bgp_evpn_es_json_frag_fill(json_object *json_frags,
+ 				       struct bgp_evpn_es *es)
+ {
+@@ -2692,6 +2808,9 @@ static void bgp_evpn_es_json_vtep_fill(json_object *json_vteps,
+ 				json_vtep_entry, "dfAlgorithm",
+ 				evpn_es_df_alg2str(es_vtep->df_alg, alg_buf,
+ 						   sizeof(alg_buf)));
++			if (!is_zero_mac(&es_vtep->rmac))
++				json_object_string_addf(json_vtep_entry, "routerMac", "%pEA",
++							&es_vtep->rmac);
+ 		}
+ 	}
+ 
+@@ -2719,13 +2838,15 @@ static void bgp_evpn_es_vteps_show_detail(struct vty *vty,
+ 
+ 		vty_out(vty, "  %pIA flags: %s", &es_vtep->vtep_ip, vtep_flag_str);
+ 
+-		if (CHECK_FLAG(es_vtep->flags, BGP_EVPNES_VTEP_ESR))
+-			vty_out(vty, " df_alg: %s df_pref: %u\n",
++		if (CHECK_FLAG(es_vtep->flags, BGP_EVPNES_VTEP_ESR)) {
++			vty_out(vty, " df_alg: %s df_pref: %u",
+ 				evpn_es_df_alg2str(es_vtep->df_alg, alg_buf,
+ 						   sizeof(alg_buf)),
+ 				es_vtep->df_pref);
+-		else
+-			vty_out(vty, "\n");
++			if (!is_zero_mac(&es_vtep->rmac))
++				vty_out(vty, " rmac: %pEA", &es_vtep->rmac);
++		}
++		vty_out(vty, "\n");
+ 	}
+ }
+ 
+@@ -3675,7 +3796,7 @@ bgp_evpn_es_evi_vtep_re_eval_active(struct bgp *bgp,
+ 		evi_vtep->es_vtep =
+ 			bgp_evpn_es_vtep_add(bgp, evi_vtep->es_evi->es,
+ 					     evi_vtep->vtep_ip, false /*esr*/,
+-					     0, 0, &ret);
++					     0, 0, NULL, &ret);
+ 	} else {
+ 		if (evi_vtep->es_vtep) {
+ 			ret = bgp_evpn_es_vtep_do_del(bgp, evi_vtep->es_vtep,
+diff --git a/bgpd/bgp_evpn_mh.h b/bgpd/bgp_evpn_mh.h
+index 5268422535..5b4dde0b0d 100644
+--- a/bgpd/bgp_evpn_mh.h
++++ b/bgpd/bgp_evpn_mh.h
+@@ -172,6 +172,9 @@ struct bgp_evpn_es_vtep {
+ 	uint8_t df_alg;
+ 	uint16_t df_pref;
+ 
++	/* Router MAC rxed via the ESR, sent only in pure-L3 multihoming */
++	struct ethaddr rmac;
++
+ 	/* memory used for adding the entry to es->es_vtep_list */
+ 	struct listnode es_listnode;
+ };
+@@ -428,6 +431,7 @@ bgp_evpn_remote_es_evi_del(struct bgp *bgp, struct bgpevpn *vpn,
+ 			   const struct prefix_evpn *p,
+ 			   struct bgp_path_info *pi);
+ extern void bgp_evpn_mh_init(void);
++extern void bgp_evpn_es_peer_rmac_refresh(void);
+ extern void bgp_evpn_mh_finish(void);
+ extern void bgp_evpn_es_cleanup_routes(struct bgp *bgp);
+ void bgp_evpn_vni_es_init(struct bgpevpn *vpn);
+diff --git a/bgpd/bgp_evpn_vty.c b/bgpd/bgp_evpn_vty.c
+index ddb7066b4e..948321b007 100644
+--- a/bgpd/bgp_evpn_vty.c
++++ b/bgpd/bgp_evpn_vty.c
+@@ -3798,6 +3798,7 @@ static void evpn_unset_advertise_subnet(struct bgp *bgp, struct bgpevpn *vpn)
+ static void evpn_set_advertise_all_vni(struct bgp *bgp, bool l3vni_neigh)
+ {
+ 	bool reimport = l3vni_neigh && !bgp->advertise_l3vni_neigh;
++	bool rmac_change = l3vni_neigh != !!bgp->advertise_l3vni_neigh;
+ 
+ 	bgp->advertise_all_vni = 1;
+ 	bgp->advertise_l3vni_neigh = l3vni_neigh;
+@@ -3807,6 +3808,10 @@ static void evpn_set_advertise_all_vni(struct bgp *bgp, bool l3vni_neigh)
+ 	/* After the zapi enable so zebra accepts the synced neighbors. */
+ 	if (reimport)
+ 		bgp_evpn_l3vni_neigh_reimport(NULL);
++
++	/* The ESRs carry the router MAC only in pure-L3 multihoming. */
++	if (rmac_change)
++		bgp_evpn_es_peer_rmac_refresh();
+ }
+ 
+ /*
+diff --git a/lib/log.c b/lib/log.c
+index 6c35387e9c..369d96dc76 100644
+--- a/lib/log.c
++++ b/lib/log.c
+@@ -464,7 +464,8 @@ static const struct zebra_desc_table command_types[] = {
+ 	DESC_ENTRY(ZEBRA_TC_FILTER_ADD),
+ 	DESC_ENTRY(ZEBRA_TC_FILTER_DELETE),
+ 	DESC_ENTRY(ZEBRA_OPAQUE_NOTIFY),
+-	DESC_ENTRY(ZEBRA_SRV6_SID_NOTIFY)
++	DESC_ENTRY(ZEBRA_SRV6_SID_NOTIFY),
++	DESC_ENTRY(ZEBRA_EVPN_ES_PEERS)
+ };
+ #undef DESC_ENTRY
+ 
+diff --git a/lib/zclient.h b/lib/zclient.h
+index 7b89bf3d99..380b8a1485 100644
+--- a/lib/zclient.h
++++ b/lib/zclient.h
+@@ -238,6 +238,7 @@ typedef enum {
+ 	ZEBRA_TC_FILTER_DELETE,
+ 	ZEBRA_OPAQUE_NOTIFY,
+ 	ZEBRA_SRV6_SID_NOTIFY,
++	ZEBRA_EVPN_ES_PEERS,
+ } zebra_message_types_t;
+ /* Zebra message types. Please update the corresponding
+  * command_types array with any changes!
+diff --git a/zebra/kernel_netlink.h b/zebra/kernel_netlink.h
+index a85d0d095b..f1c7d315c1 100644
+--- a/zebra/kernel_netlink.h
++++ b/zebra/kernel_netlink.h
+@@ -52,7 +52,15 @@ typedef enum {
+ 	 * neither side may depend on its position.
+ 	 */
+ 	RTM_FPM_MAC_REPLAY_END = 149,
+-	RTM_FPM_LAST = RTM_FPM_MAC_REPLAY_END,
++	/*
++	 * The peers of a local Ethernet Segment, with their router MAC (pure-L3
++	 * multihoming): struct evpn_es_peers_msg, the FPM_EVPN_ES_PEER_IFNAME
++	 * attribute, then one FPM_EVPN_ES_PEER attribute per peer. DEL carries
++	 * no peer. Pinned like the above.
++	 */
++	RTM_FPM_ADD_EVPN_ES_PEERS = 150,
++	RTM_FPM_DEL_EVPN_ES_PEERS = 151,
++	RTM_FPM_LAST = RTM_FPM_DEL_EVPN_ES_PEERS,
+ 	RTM_FPM_MAX = RTM_FPM_LAST
+ } rtm_fpm_msg_types_et;
+ 
+@@ -72,6 +80,20 @@ struct evpn_backup_nhg_msg {
+ 	int ebnm_backup_nhg_id;
+ };
+ 
++struct evpn_es_peers_msg {
++	int eepm_ifindex; /* the ES's local interface */
++};
++
++#define FPM_EVPN_ES_PEER 1	 /* struct fpm_evpn_es_peer */
++#define FPM_EVPN_ES_PEER_IFNAME 2 /* the ES's interface name, NUL-terminated */
++
++struct fpm_evpn_es_peer {
++	uint8_t family; /* AF_INET or AF_INET6 */
++	uint8_t pad;
++	uint8_t rmac[6];
++	uint8_t addr[16]; /* VTEP IP; 4 bytes used for AF_INET */
++};
++
+ #define FPM_SHL_IPV4_ADDR 1
+ #define FPM_SHL_IPV6_ADDR 2
+ #define FPM_SHL_LAST FPM_SHL_IPV6_ADDR
+diff --git a/zebra/zapi_msg.c b/zebra/zapi_msg.c
+index dd61d46935..77dcef5587 100644
+--- a/zebra/zapi_msg.c
++++ b/zebra/zapi_msg.c
+@@ -4232,6 +4232,7 @@ void (*const zserv_handlers[])(ZAPI_HANDLER_ARGS) = {
+ 	[ZEBRA_TC_CLASS_DELETE] = zread_tc_class,
+ 	[ZEBRA_TC_FILTER_ADD] = zread_tc_filter,
+ 	[ZEBRA_TC_FILTER_DELETE] = zread_tc_filter,
++	[ZEBRA_EVPN_ES_PEERS] = zebra_evpn_proc_es_peers,
+ };
+ 
+ /*
+diff --git a/zebra/zebra_evpn_mh.c b/zebra/zebra_evpn_mh.c
+index 91a05b7131..e3c3dda806 100644
+--- a/zebra/zebra_evpn_mh.c
++++ b/zebra/zebra_evpn_mh.c
+@@ -50,6 +50,9 @@ DEFINE_MTYPE_STATIC(ZEBRA, ZMH_INFO, "MH global info");
+ DEFINE_MTYPE_STATIC(ZEBRA, ZES_VTEP, "VTEP attached to the ES");
+ DEFINE_MTYPE_STATIC(ZEBRA, L2_NH, "L2 nexthop");
+ DEFINE_MTYPE_STATIC(ZEBRA, MH_VTEP, "EVPN MH peer VTEP");
++DEFINE_MTYPE_STATIC(ZEBRA, ZES_PEERS, "ES peers");
++
++DEFINE_HOOK(zebra_evpn_es_peers_update, (struct zebra_evpn_es *es), (es));
+ 
+ static void zebra_evpn_es_get_one_base_evpn(void);
+ static void zebra_evpn_l3vni_readvertise_bd_neighbors(struct zebra_evpn_access_bd *acc_bd);
+@@ -2253,6 +2256,7 @@ static void zebra_evpn_es_free(struct zebra_evpn_es **esp)
+ 	list_delete(&es->es_evi_list);
+ 	list_delete(&es->es_vtep_list);
+ 	list_delete(&es->mac_list);
++	XFREE(MTYPE_ZES_PEERS, es->peers);
+ 
+ 	/* remove from the VNI-ESI rb tree */
+ 	RB_REMOVE(zebra_es_rb_head, &zmh_info->es_rb_tree, es);
+@@ -2675,6 +2679,35 @@ static void zebra_evpn_es_local_info_set(struct zebra_evpn_es *es,
+ 	zebra_evpn_l3vni_readvertise_acc_port(zif->ifp);
+ }
+ 
++/* Take over peers (cnt entries, allocated with MTYPE_ZES_PEERS) as the peers of
++ * the local ES, and tell the dataplane modules if they changed.
++ */
++static void zebra_evpn_es_peers_set(struct zebra_evpn_es *es, struct zebra_evpn_es_peer *peers,
++				    uint32_t cnt)
++{
++	uint32_t i;
++
++	if (cnt == es->peer_cnt) {
++		for (i = 0; i < cnt; i++)
++			if (!ipaddr_is_same(&peers[i].vtep_ip, &es->peers[i].vtep_ip) ||
++			    memcmp(&peers[i].rmac, &es->peers[i].rmac, ETH_ALEN))
++				break;
++		if (i == cnt) {
++			XFREE(MTYPE_ZES_PEERS, peers);
++			return;
++		}
++	}
++
++	XFREE(MTYPE_ZES_PEERS, es->peers);
++	es->peers = peers;
++	es->peer_cnt = cnt;
++
++	if (IS_ZEBRA_DEBUG_EVPN_MH_ES)
++		zlog_debug("es %s peers: %u", es->esi_str, cnt);
++
++	hook_call(zebra_evpn_es_peers_update, es);
++}
++
+ static void zebra_evpn_es_local_info_clear(struct zebra_evpn_es **esp)
+ {
+ 	struct zebra_if *zif;
+@@ -2711,6 +2744,9 @@ static void zebra_evpn_es_local_info_clear(struct zebra_evpn_es **esp)
+ 	if (!dplane_updated)
+ 		zebra_evpn_es_br_port_dplane_clear(es);
+ 
++	/* The modules drop the peers while the ES still names its interface. */
++	zebra_evpn_es_peers_set(es, NULL, 0);
++
+ 	/* clear the es from the parent interface */
+ 	zif->es_info.es = NULL;
+ 	es->zif = NULL;
+@@ -2955,6 +2991,51 @@ stream_failure:
+ 	return;
+ }
+ 
++/* BGP's list of the peers of a local ES that carry their router MAC on their
++ * ESR (pure-L3 multihoming). Nothing in zebra uses it; it is kept for the
++ * dataplane modules.
++ */
++void zebra_evpn_proc_es_peers(ZAPI_HANDLER_ARGS)
++{
++	struct zebra_evpn_es_peer *peers = NULL;
++	struct zebra_evpn_es *es;
++	struct stream *s = msg;
++	char esi_buf[ESI_STR_LEN];
++	uint32_t cnt;
++	uint32_t i;
++	esi_t esi;
++
++	STREAM_GET(&esi, s, sizeof(esi_t));
++	STREAM_GETL(s, cnt);
++	if (cnt > ES_VTEP_MAX_CNT) {
++		zlog_warn("%s: ES %s with %u peers, more than %u", __func__,
++			  esi_to_str(&esi, esi_buf, sizeof(esi_buf)), cnt, ES_VTEP_MAX_CNT);
++		return;
++	}
++
++	if (cnt)
++		peers = XCALLOC(MTYPE_ZES_PEERS, cnt * sizeof(*peers));
++	for (i = 0; i < cnt; i++) {
++		STREAM_GET_IPADDR(s, &peers[i].vtep_ip);
++		STREAM_GET(&peers[i].rmac, s, ETH_ALEN);
++	}
++
++	es = zebra_evpn_es_find(&esi);
++	if (!es || !CHECK_FLAG(es->flags, ZEBRA_EVPNES_LOCAL) || !es->zif) {
++		if (IS_ZEBRA_DEBUG_EVPN_MH_ES)
++			zlog_debug("ES peers for %s ignored, not a local ES",
++				   esi_to_str(&esi, esi_buf, sizeof(esi_buf)));
++		XFREE(MTYPE_ZES_PEERS, peers);
++		return;
++	}
++
++	zebra_evpn_es_peers_set(es, peers, cnt);
++	return;
++
++stream_failure:
++	XFREE(MTYPE_ZES_PEERS, peers);
++}
++
+ void zebra_evpn_es_mac_deref_entry(struct zebra_mac *mac)
+ {
+ 	struct zebra_evpn_es *es = mac->es;
+@@ -3529,6 +3610,7 @@ static void zebra_evpn_es_show_entry_detail(struct vty *vty,
+ 	struct zebra_evpn_es_vtep *es_vtep;
+ 	struct listnode	*node;
+ 	char thread_buf[EVENT_TIMER_STRLEN];
++	uint32_t i;
+ 
+ 	if (json) {
+ 		json_object *json_vteps;
+@@ -3582,6 +3664,20 @@ static void zebra_evpn_es_show_entry_detail(struct vty *vty,
+ 			zebra_evpn_es_json_vtep_fill(es, json_vteps);
+ 			json_object_object_add(json, "vteps", json_vteps);
+ 		}
++		if (es->peer_cnt) {
++			json_object *json_peers = json_object_new_array();
++
++			for (i = 0; i < es->peer_cnt; i++) {
++				json_object *json_peer = json_object_new_object();
++
++				json_object_string_addf(json_peer, "vtep", "%pIA",
++							&es->peers[i].vtep_ip);
++				json_object_string_addf(json_peer, "routerMac", "%pEA",
++							&es->peers[i].rmac);
++				json_object_array_add(json_peers, json_peer);
++			}
++			json_object_object_add(json, "esPeers", json_peers);
++		}
+ 	} else {
+ 		type_str[0] = '\0';
+ 		if (es->flags & ZEBRA_EVPNES_LOCAL)
+@@ -3635,6 +3731,12 @@ static void zebra_evpn_es_show_entry_detail(struct vty *vty,
+ 			vty_out(vty, " nh: %u\n",
+ 				es_vtep->nh ? es_vtep->nh->nh_id : 0);
+ 		}
++		if (es->peer_cnt) {
++			vty_out(vty, " ES peers:\n");
++			for (i = 0; i < es->peer_cnt; i++)
++				vty_out(vty, "     %pIA rmac: %pEA\n", &es->peers[i].vtep_ip,
++					&es->peers[i].rmac);
++		}
+ 
+ 		vty_out(vty, "\n");
+ 	}
+diff --git a/zebra/zebra_evpn_mh.h b/zebra/zebra_evpn_mh.h
+index 4836009193..ec480ed3c6 100644
+--- a/zebra/zebra_evpn_mh.h
++++ b/zebra/zebra_evpn_mh.h
+@@ -82,6 +82,12 @@ struct zebra_evpn_es {
+ 	 */
+ 	uint16_t df_pref;
+ 
++	/* [EVPNES_LOCAL] ES peers that carry their router MAC on their ESR
++	 * (pure-L3 multihoming), from BGP for the dataplane modules
++	 */
++	struct zebra_evpn_es_peer *peers;
++	uint32_t peer_cnt;
++
+ 	/* When a new ES is configured it is held in a non-DF state
+ 	 * for 3 seconds. This allows the peer Type-4 routes to be
+ 	 * imported before running the DF election.
+@@ -90,6 +96,17 @@ struct zebra_evpn_es {
+ 	struct event *df_delay_timer;
+ };
+ RB_HEAD(zebra_es_rb_head, zebra_evpn_es);
++
++/* A peer of a local ES, as dataplane modules see it */
++struct zebra_evpn_es_peer {
++	struct ipaddr vtep_ip;
++	struct ethaddr rmac;
++};
++
++/* Called when the peers of a local ES change, and with none as the ES stops
++ * being local, while es->zif still names its interface.
++ */
++DECLARE_HOOK(zebra_evpn_es_peers_update, (struct zebra_evpn_es *es), (es));
+ RB_PROTOTYPE(zebra_es_rb_head, zebra_evpn_es, rb_node, zebra_es_rb_cmp);
+ 
+ /* ES per-EVI info
+@@ -436,6 +453,7 @@ extern void zebra_evpn_es_show_esi(struct vty *vty, bool uj, esi_t *esi);
+ extern void zebra_evpn_mh_vtep_show(struct vty *vty, bool uj);
+ extern void zebra_evpn_update_all_es(struct zebra_evpn *zevpn);
+ extern void zebra_evpn_proc_remote_es(ZAPI_HANDLER_ARGS);
++extern void zebra_evpn_proc_es_peers(ZAPI_HANDLER_ARGS);
+ int zebra_evpn_remote_es_add(const esi_t *esi, struct ipaddr *vtep_ip, bool esr_rxed,
+ 			     uint8_t df_alg, uint16_t df_pref);
+ int zebra_evpn_remote_es_del(const esi_t *esi, struct ipaddr *vtep_ip);
+-- 
+2.43.0
+

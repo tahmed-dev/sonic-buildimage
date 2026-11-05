@@ -264,3 +264,39 @@ size_t fpm_mac_pin_encode(const struct fpm_mac_pin *pin, bool del, void *buf,
 
 	return NLMSG_ALIGN(n->nlmsg_len);
 }
+
+size_t fpm_es_peers_encode(int ifindex, const char *ifname,
+			   const struct fpm_es_peer *peers, uint32_t cnt,
+			   void *buf, size_t buflen)
+{
+	struct nlmsghdr *n = buf;
+	size_t namelen;
+	uint32_t i;
+
+	if (buf == NULL || ifname == NULL || cnt > FPM_ES_PEERS_MAX ||
+	    (cnt && peers == NULL) || buflen < NLMSG_SPACE(sizeof(ifindex)))
+		return 0;
+
+	namelen = strnlen(ifname, FPM_ES_IFNAMSIZ);
+	if (namelen == 0 || namelen == FPM_ES_IFNAMSIZ)
+		return 0;
+
+	memset(buf, 0, NLMSG_SPACE(sizeof(ifindex)));
+	n->nlmsg_len = NLMSG_LENGTH(sizeof(ifindex));
+	n->nlmsg_type = cnt ? FPM_ES_PEERS_ADD : FPM_ES_PEERS_DEL;
+	n->nlmsg_flags = NLM_F_REQUEST;
+	if (cnt)
+		n->nlmsg_flags |= NLM_F_CREATE | NLM_F_REPLACE;
+	memcpy(NLMSG_DATA(n), &ifindex, sizeof(ifindex));
+
+	if (!fpm_mac_put_attr(n, buflen, FPM_ES_PEER_IFNAME_ATTR, ifname,
+			      namelen + 1))
+		return 0;
+
+	for (i = 0; i < cnt; i++)
+		if (!fpm_mac_put_attr(n, buflen, FPM_ES_PEER_ATTR, &peers[i],
+				      sizeof(peers[i])))
+			return 0;
+
+	return NLMSG_ALIGN(n->nlmsg_len);
+}

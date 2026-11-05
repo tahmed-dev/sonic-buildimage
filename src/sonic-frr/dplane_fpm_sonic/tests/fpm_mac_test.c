@@ -18,14 +18,16 @@
  * @file fpm_mac_test.c
  * @brief Unit tests for the FPM MAC messages exchanged with fpmsyncd.
  *
- * fpm_mac_decode(), fpm_mac_encode() and fpm_mac_pin_encode() are the parts of
- * the FPM MAC path that run without zebra: everything else mutates the EVPN
- * tables on zebra's main thread. The decode tests build the messages fpmsyncd
- * sends and check the decoded fields, including the malformed cases that would
- * otherwise install a zero MAC or a wrong VLAN. The encode tests check every
- * field fpmsyncd reads in the messages it is sent.
+ * fpm_mac_decode(), fpm_mac_encode(), fpm_mac_pin_encode() and
+ * fpm_es_peers_encode() are the parts of the FPM MAC path that run without
+ * zebra: everything else mutates the EVPN tables on zebra's main thread. The
+ * decode tests build the messages fpmsyncd sends and check the decoded fields,
+ * including the malformed cases that would otherwise install a zero MAC or a
+ * wrong VLAN. The encode tests check every field fpmsyncd reads in the messages
+ * it is sent.
  */
 
+#include <arpa/inet.h>
 #include <CUnit/Basic.h>
 #include <CUnit/CUnit.h>
 #include <linux/neighbour.h>
@@ -666,6 +668,147 @@ static void test_pin_encode_rejects_short_buffer(void)
 	CU_ASSERT_EQUAL(fpm_mac_pin_encode(NULL, false, &m, sizeof(m)), 0);
 }
 
+struct es_peers_msg {
+	struct nlmsghdr n;
+	int ifindex;
+	char buf[TEST_BUF_LEN];
+};
+
+static void es_peer_init(struct fpm_es_peer *p, int family, const char *ip,
+			 uint8_t last)
+{
+	memset(p, 0, sizeof(*p));
+	p->family = (uint8_t)family;
+	memcpy(p->rmac, kMac, ETH_ALEN);
+	p->rmac[ETH_ALEN - 1] = last;
+	CU_ASSERT_EQUAL(inet_pton(family, ip, p->addr), 1);
+}
+
+static struct rtattr *es_peers_first_attr(struct es_peers_msg *m, int *len)
+{
+	*len = (int)(m->n.nlmsg_len - NLMSG_LENGTH(sizeof(int)));
+	return (struct rtattr *)((char *)&m->n +
+				 NLMSG_ALIGN(NLMSG_LENGTH(sizeof(int))));
+}
+
+static const char kEsIfname[] = "PortChannel1";
+
+/* The port name comes first, as fpmsyncd's key; then each peer as a fixed
+ * 24-byte struct, in the order sent. */
+static void test_es_peers_encode(void)
+{
+	struct fpm_es_peer peers[2];
+	struct es_peers_msg m;
+	struct rtattr *rta;
+	int len, n = 0;
+	size_t mlen;
+
+	CU_ASSERT_EQUAL(sizeof(struct fpm_es_peer), 24);
+	es_peer_init(&peers[0], AF_INET, "10.1.0.33", 0x01);
+	es_peer_init(&peers[1], AF_INET6, "fc00:1::33", 0x02);
+	memset(&m, 0xAB, sizeof(m));
+	mlen = fpm_es_peers_encode(42, kEsIfname, peers, 2, &m, sizeof(m));
+	CU_ASSERT_EQUAL_FATAL(mlen, NLMSG_ALIGN(m.n.nlmsg_len));
+	CU_ASSERT_EQUAL(mlen, NLMSG_SPACE(sizeof(int)) +
+				      RTA_SPACE(sizeof(kEsIfname)) +
+				      2 * RTA_SPACE(sizeof(struct fpm_es_peer)));
+	CU_ASSERT_EQUAL(m.n.nlmsg_type, FPM_ES_PEERS_ADD);
+	CU_ASSERT_EQUAL(m.n.nlmsg_type, 150);
+	CU_ASSERT_EQUAL(m.n.nlmsg_flags,
+			NLM_F_REQUEST | NLM_F_CREATE | NLM_F_REPLACE);
+	CU_ASSERT_EQUAL(m.n.nlmsg_seq, 0);
+	CU_ASSERT_EQUAL(m.ifindex, 42);
+
+	rta = es_peers_first_attr(&m, &len);
+	CU_ASSERT_FATAL(RTA_OK(rta, len));
+	CU_ASSERT_EQUAL(rta->rta_type, FPM_ES_PEER_IFNAME_ATTR);
+	CU_ASSERT_EQUAL((size_t)RTA_PAYLOAD(rta), sizeof(kEsIfname));
+	CU_ASSERT_STRING_EQUAL((const char *)RTA_DATA(rta), kEsIfname);
+
+	for (rta = RTA_NEXT(rta, len); RTA_OK(rta, len);
+	     rta = RTA_NEXT(rta, len), n++) {
+		CU_ASSERT_FATAL(n < 2);
+		CU_ASSERT_EQUAL(rta->rta_type, FPM_ES_PEER_ATTR);
+		CU_ASSERT_EQUAL((size_t)RTA_PAYLOAD(rta),
+				sizeof(struct fpm_es_peer));
+		CU_ASSERT_EQUAL(memcmp(RTA_DATA(rta), &peers[n],
+				       sizeof(struct fpm_es_peer)),
+				0);
+	}
+	CU_ASSERT_EQUAL(n, 2);
+	CU_ASSERT_EQUAL(len, 0);
+}
+
+/* An ES with no peers left is a delete carrying the ifindex and the name
+ * only, so it names a port that is already gone. */
+static void test_es_peers_encode_delete(void)
+{
+	struct es_peers_msg m;
+	struct rtattr *rta;
+	int len;
+
+	memset(&m, 0xAB, sizeof(m));
+	CU_ASSERT_EQUAL(fpm_es_peers_encode(42, kEsIfname, NULL, 0, &m,
+					    sizeof(m)),
+			NLMSG_SPACE(sizeof(int)) +
+				RTA_SPACE(sizeof(kEsIfname)));
+	CU_ASSERT_EQUAL(m.n.nlmsg_type, FPM_ES_PEERS_DEL);
+	CU_ASSERT_EQUAL(m.n.nlmsg_type, 151);
+	CU_ASSERT_EQUAL(m.n.nlmsg_flags, NLM_F_REQUEST);
+	CU_ASSERT_EQUAL(m.ifindex, 42);
+
+	rta = es_peers_first_attr(&m, &len);
+	CU_ASSERT_FATAL(RTA_OK(rta, len));
+	CU_ASSERT_EQUAL(rta->rta_type, FPM_ES_PEER_IFNAME_ATTR);
+	CU_ASSERT_STRING_EQUAL((const char *)RTA_DATA(rta), kEsIfname);
+	rta = RTA_NEXT(rta, len);
+	CU_ASSERT_FALSE(RTA_OK(rta, len));
+}
+
+/* A peer list that does not fit, or is longer than zebra keeps, is not sent
+ * in part. */
+static void test_es_peers_encode_rejects(void)
+{
+	struct fpm_es_peer peers[FPM_ES_PEERS_MAX + 1];
+	struct es_peers_msg m;
+	uint32_t i;
+
+	for (i = 0; i <= FPM_ES_PEERS_MAX; i++)
+		es_peer_init(&peers[i], AF_INET, "10.1.0.33", (uint8_t)i);
+
+	CU_ASSERT_TRUE(fpm_es_peers_encode(42, kEsIfname, peers,
+					   FPM_ES_PEERS_MAX, &m, sizeof(m)) > 0);
+	CU_ASSERT_EQUAL(fpm_es_peers_encode(42, kEsIfname, peers,
+					    FPM_ES_PEERS_MAX + 1, &m,
+					    sizeof(m)),
+			0);
+	CU_ASSERT_EQUAL(fpm_es_peers_encode(42, kEsIfname, peers, 2, &m,
+					    NLMSG_SPACE(sizeof(int)) +
+						    RTA_SPACE(sizeof(kEsIfname)) +
+						    RTA_SPACE(sizeof(peers[0]))),
+			0);
+	CU_ASSERT_EQUAL(fpm_es_peers_encode(42, kEsIfname, NULL, 0, &m,
+					    NLMSG_SPACE(sizeof(int)) +
+						    RTA_SPACE(sizeof(kEsIfname)) -
+						    1),
+			0);
+	CU_ASSERT_EQUAL(fpm_es_peers_encode(42, kEsIfname, NULL, 1, &m,
+					    sizeof(m)),
+			0);
+	CU_ASSERT_EQUAL(fpm_es_peers_encode(42, kEsIfname, peers, 1, NULL,
+					    sizeof(m)),
+			0);
+	CU_ASSERT_EQUAL(fpm_es_peers_encode(42, NULL, peers, 1, &m, sizeof(m)),
+			0);
+	CU_ASSERT_EQUAL(fpm_es_peers_encode(42, "", peers, 1, &m, sizeof(m)),
+			0);
+	CU_ASSERT_EQUAL(fpm_es_peers_encode(42, "PortChannel12345", peers, 1,
+					    &m, sizeof(m)),
+			0);
+	CU_ASSERT_TRUE(fpm_es_peers_encode(42, "PortChannel1234", peers, 1, &m,
+					   sizeof(m)) > 0);
+}
+
 int main(void)
 {
 	CU_pSuite suite;
@@ -711,7 +854,12 @@ int main(void)
 	    !CU_add_test(suite, "pin encoded", test_pin_encode) ||
 	    !CU_add_test(suite, "pin delete", test_pin_encode_delete) ||
 	    !CU_add_test(suite, "pin short buffer rejected",
-			 test_pin_encode_rejects_short_buffer))
+			 test_pin_encode_rejects_short_buffer) ||
+	    !CU_add_test(suite, "ES peers encoded", test_es_peers_encode) ||
+	    !CU_add_test(suite, "ES peers delete",
+			 test_es_peers_encode_delete) ||
+	    !CU_add_test(suite, "ES peers unusable rejected",
+			 test_es_peers_encode_rejects))
 		goto fail;
 
 	CU_basic_set_mode(CU_BRM_SILENT);

@@ -156,4 +156,41 @@ struct fpm_mac_pin {
 extern size_t fpm_mac_pin_encode(const struct fpm_mac_pin *pin, bool del,
 				 void *buf, size_t buflen);
 
+/*
+ * The peers of a local Ethernet Segment with their router MAC (pure-L3
+ * multihoming), which fpmsyncd writes to APP_DB EVPN_ES_PEER_TABLE. These are
+ * zebra's RTM_FPM_ADD/DEL_EVPN_ES_PEERS, FPM_EVPN_ES_PEER(_IFNAME) and struct
+ * fpm_evpn_es_peer (zebra/kernel_netlink.h), repeated to keep this file free of
+ * zebra headers; sonic-swss repeats them in fpmsyncd/fpm/fpm.h.
+ */
+#define FPM_ES_PEERS_ADD 150
+#define FPM_ES_PEERS_DEL 151
+#define FPM_ES_PEER_ATTR 1
+#define FPM_ES_PEER_IFNAME_ATTR 2
+#define FPM_ES_PEERS_MAX 10	/* ES_VTEP_MAX_CNT */
+#define FPM_ES_IFNAMSIZ 16	/* IFNAMSIZ, with the NUL */
+
+struct fpm_es_peer {
+	uint8_t family;		/* AF_INET or AF_INET6 */
+	uint8_t pad;
+	uint8_t rmac[ETH_ALEN];
+	uint8_t addr[16];	/* VTEP IP; 4 bytes used for AF_INET */
+};
+
+/*
+ * Encode the peers of the Ethernet Segment on interface ifname:
+ *
+ *   nlmsg_type   FPM_ES_PEERS_ADD, or FPM_ES_PEERS_DEL when there are none
+ *   body         int ifindex (struct evpn_es_peers_msg)
+ *   attributes   FPM_ES_PEER_IFNAME_ATTR, ifname with its NUL, which names
+ *                the port after it is gone; then one FPM_ES_PEER_ATTR per
+ *                peer, a struct fpm_es_peer
+ *
+ * Returns the message length, or 0 when it does not fit, ifname is empty or
+ * too long, or cnt is too large.
+ */
+extern size_t fpm_es_peers_encode(int ifindex, const char *ifname,
+				  const struct fpm_es_peer *peers, uint32_t cnt,
+				  void *buf, size_t buflen);
+
 #endif /* _FPM_MAC_H */
