@@ -23,8 +23,33 @@ function wait_until_iface_ready
     echo "Interface ${IFACE} is ready!"
 }
 
+# ndppd puts the MAC its interface has when it starts in the NAs it proxies, and never reads it
+# again. intfmgrd gives a static anycast gateway VLAN interface the gateway MAC some time after
+# the VLAN is created, so wait for it, or ndppd would send hosts to the system MAC.
+function wait_until_iface_mac
+{
+    IFACE=$1
+    MAC=$2
+
+    echo "Waiting until interface $IFACE has MAC $MAC..."
+    for i in $(seq 1 120); do
+        if [ "$(cat /sys/class/net/${IFACE}/address 2> /dev/null)" == "$MAC" ]; then
+            echo "Interface ${IFACE} has MAC ${MAC}"
+            return
+        fi
+        sleep 1
+    done
+
+    echo "Interface ${IFACE} does not have MAC ${MAC} after 120 s, going on"
+}
+
 
 # Wait for all interfaces to be up and ready
 {% for (name, prefix) in VLAN_INTERFACE|pfx_filter %}
 wait_until_iface_ready ${VLAN_TABLE_PREFIX} {{ name }}
 {% endfor %}
+{% if SAG is defined and 'GLOBAL' in SAG and SAG['GLOBAL']['gateway_mac'] is defined %}
+{%     for name in VLAN_INTERFACE if name is string and VLAN_INTERFACE[name].get('static_anycast_gateway') == 'true' %}
+wait_until_iface_mac {{ name }} {{ SAG['GLOBAL']['gateway_mac'] | lower }}
+{%     endfor %}
+{% endif %}
