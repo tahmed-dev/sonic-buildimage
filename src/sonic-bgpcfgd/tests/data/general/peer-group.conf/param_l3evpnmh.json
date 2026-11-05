@@ -1,0 +1,11 @@
+{
+    "CONFIG_DB__DEVICE_METADATA": {
+        "localhost": {
+            "type": "ToRRouter",
+            "subtype": "L3EvpnMH"
+        }
+    },
+    "CONFIG_DB__BGP_BBR": {
+        "status": "disabled"
+    }
+}

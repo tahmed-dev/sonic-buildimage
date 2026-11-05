@@ -45,6 +45,17 @@
     table-map SELECTIVE_ROUTE_DOWNLOAD_V6
 {% endif %}
   exit-address-family
+{% if CONFIG_DB__DEVICE_METADATA['localhost']['subtype'] == 'L3EvpnMH' %}
+!
+! Pure-L3 EVPN multihoming: the ES peers share this AS, so accept the EVPN routes it originates
+!
+  address-family l2vpn evpn
+    neighbor PEER_V4 activate
+    neighbor PEER_V4 allowas-in origin
+    neighbor PEER_V6 activate
+    neighbor PEER_V6 allowas-in origin
+  exit-address-family
+{% endif %}
 {% if (CONFIG_DB__BGP_DEVICE_GLOBAL is defined) and ('CONFED' in CONFIG_DB__BGP_DEVICE_GLOBAL) and ('asn' in CONFIG_DB__BGP_DEVICE_GLOBAL['CONFED']) %}
 !
 ! BGP confederation: confed-external neighbors (e.g. T3) are 'external' to FRR

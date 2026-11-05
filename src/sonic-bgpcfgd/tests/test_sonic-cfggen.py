@@ -38,6 +38,12 @@ def test_bgpd_main_conf_base():
              "bgpd.main.conf.j2/base.json",
              "bgpd.main.conf.j2/base.conf")
 
+def test_bgpd_main_conf_l3evpnmh():
+    run_test("L3EvpnMH bgpd.main.conf.j2",
+             "bgpd/bgpd.main.conf.j2",
+             "bgpd.main.conf.j2/l3evpnmh.json",
+             "bgpd.main.conf.j2/l3evpnmh.conf")
+
 def test_bgpd_main_conf_comprehensive():
     run_test("Comprehensive bgpd.main.conf.j2",
              "bgpd/bgpd.main.conf.j2",

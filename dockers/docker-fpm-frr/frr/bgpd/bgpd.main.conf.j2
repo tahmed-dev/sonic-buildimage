@@ -218,6 +218,12 @@ router bgp {{ DEVICE_METADATA['localhost']['bgp_asn'] }}
   exit-address-family
 {% endblock maximum_paths %}
 {% endif %}
+{% if 'subtype' in DEVICE_METADATA['localhost'] and DEVICE_METADATA['localhost']['subtype'] == 'L3EvpnMH' %}
+!
+  address-family l2vpn evpn
+    advertise-all-vni l3vni-neigh
+  exit-address-family
+{% endif %}
 {% endif %}
 !
 ! end of template: bgpd/bgpd.main.conf.j2
