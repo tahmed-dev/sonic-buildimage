@@ -14,9 +14,14 @@ def qn(tag):
     return str(QName(minigraph.ns, tag))
 
 
+def qn1(tag):
+    return str(QName(minigraph.ns1, tag))
+
+
 ES = {'type': 'TYPE_3_MAC_BASED', 'esi': 'AUTO'}
 ES_PORTCHANNELS = ('PortChannel01', 'PortChannel02', 'PortChannel03')
 SAG_VLAN_INTERFACE = {'static_anycast_gateway': 'true', 'proxy_arp': 'enabled', 'grat_arp': 'enabled'}
+TIMERS = {'EvpnMhStartupDelay': '30', 'EvpnMhMacHoldtime': '5', 'EvpnMhNeighHoldtime': '5'}
 
 
 class TestMinigraphL3EvpnMh(TestCase):
@@ -32,13 +37,19 @@ class TestMinigraphL3EvpnMh(TestCase):
     def tearDown(self):
         shutil.rmtree(self.tmp_dir)
 
-    def write_graph(self, subtype='L3EvpnMH', vni=None, vlan1000_id=None):
+    def write_graph(self, subtype='L3EvpnMH', vni=None, vlan1000_id=None, properties=None):
         tree = ET.parse(self.sample_graph)
         root = tree.getroot()
         if subtype is not None:
             for device in root.find(qn('PngDec')).find(qn('Devices')):
                 if device.findtext(qn('Hostname')) == 'switch-t0':
                     ET.SubElement(device, qn('SubType')).text = subtype
+        for name, value in (properties or {}).items():
+            for device in root.find(qn('MetadataDeclaration')).find(qn('Devices')):
+                if device.findtext(qn1('Name')) == 'switch-t0':
+                    device_property = ET.SubElement(device.find(qn1('Properties')), qn1('DeviceProperty'))
+                    ET.SubElement(device_property, qn1('Name')).text = name
+                    ET.SubElement(device_property, qn1('Value')).text = value
         dpg = root.find(qn('DpgDec')).find(qn('DeviceDataPlaneInfo'))
         if vni is not None:
             vni_element = ET.Element(qn('VNI'))
@@ -111,8 +122,9 @@ class TestMinigraphL3EvpnMh(TestCase):
         result = self.parse(subtype='SmartSwitch', vni='10200')
 
         self.assertNotIn('subtype', result['DEVICE_METADATA']['localhost'])
-        for table in ('VXLAN_EVPN_NVO', 'VXLAN_TUNNEL_MAP', 'VRF', 'EVPN_ETHERNET_SEGMENT', 'SAG'):
+        for table in ('VXLAN_EVPN_NVO', 'VXLAN_TUNNEL_MAP', 'VRF', 'EVPN_ETHERNET_SEGMENT', 'SAG', 'EVPN_MH_GLOBAL'):
             self.assertNotIn(table, result)
+        self.assertEqual(result['SYSTEM_DEFAULTS']['ip_decap'], {'status': 'enabled'})
         self.assertNotIn('Vlan4000', result['VLAN'])
         self.assertNotIn('system_mac', result['PORTCHANNEL']['PortChannel01'])
         self.assertEqual(result['VLAN_INTERFACE']['Vlan2000'], {})
@@ -124,9 +136,35 @@ class TestMinigraphL3EvpnMh(TestCase):
         for table in ('VXLAN_EVPN_NVO', 'VXLAN_TUNNEL_MAP', 'VRF', 'EVPN_ETHERNET_SEGMENT', 'SAG'):
             self.assertNotIn(table, result)
 
+    def test_l3_evpn_mh_timers_from_device_properties(self):
+        result = self.parse(properties=TIMERS)
+
+        self.assertEqual(result['EVPN_MH_GLOBAL'], {
+            'default': {'startup_delay': '30', 'mac_holdtime': '5', 'neigh_holdtime': '5'}
+        })
+
+    def test_l3_evpn_mh_without_timers_leaves_the_defaults(self):
+        self.assertNotIn('EVPN_MH_GLOBAL', self.parse())
+
+    def test_l3_evpn_mh_ignores_timers_out_of_range(self):
+        result = self.parse(properties={
+            'EvpnMhStartupDelay': '3601',
+            'EvpnMhMacHoldtime': '-1',
+            'EvpnMhNeighHoldtime': '86400'
+        })
+
+        self.assertEqual(result['EVPN_MH_GLOBAL'], {'default': {'neigh_holdtime': '86400'}})
+
+    def test_l3_evpn_mh_disables_ip_decap(self):
+        self.assertEqual(self.parse()['SYSTEM_DEFAULTS']['ip_decap'], {'status': 'disabled'})
+        self.assertEqual(self.parse(subtype=None)['SYSTEM_DEFAULTS']['ip_decap'], {'status': 'enabled'})
+
+    def test_timers_need_the_subtype(self):
+        self.assertNotIn('EVPN_MH_GLOBAL', self.parse(subtype=None, properties=TIMERS))
+
     def test_l3_evpn_mh_config_is_valid_yang(self):
         yang = utils.YangWrapper()
         for vni in ('10200', None):
             with self.subTest(vni=vni):
-                graph = self.write_graph(vni=vni)
+                graph = self.write_graph(vni=vni, properties=TIMERS)
                 self.assertTrue(yang.validate(['-m', graph, '-p', self.port_config]))

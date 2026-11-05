@@ -75,6 +75,13 @@ L3_EVPN_MH_SUBTYPE = 'L3EvpnMH'
 # L3VNI used when the DPG has no VNI element, and the VLAN it is mapped to
 L3_EVPN_MH_VNI_DEFAULT = 4000
 L3_EVPN_MH_VLAN_ID = 4000
+# Device properties that set the EVPN multihoming timers: the EVPN_MH_GLOBAL field each sets,
+# and its upper bound in seconds, as sonic-evpn.yang has them
+L3_EVPN_MH_TIMERS = {
+    'EvpnMhStartupDelay': ('startup_delay', 3600),
+    'EvpnMhMacHoldtime': ('mac_holdtime', 86400),
+    'EvpnMhNeighHoldtime': ('neigh_holdtime', 86400),
+}
 
 # Defination of custom acl table types
 acl_table_type_defination = {
@@ -1831,12 +1838,43 @@ def parse_dpg_vni(root, hname):
         return None
     return None
 
+def get_device_properties(root, hname):
+    """ Return the device's properties in the MetadataDeclaration, as a name to value dict """
+    props = {}
+    devices = root.find(str(QName(ns, "MetadataDeclaration")) + '/' + str(QName(ns, "Devices")))
+    if devices is None:
+        return props
+    for device in devices.findall(str(QName(ns1, "DeviceMetadata"))):
+        if (device.findtext(str(QName(ns1, "Name"))) or '').lower() != hname.lower():
+            continue
+        properties = device.find(str(QName(ns1, "Properties")))
+        if properties is None:
+            continue
+        for device_property in properties.findall(str(QName(ns1, "DeviceProperty"))):
+            name = device_property.findtext(str(QName(ns1, "Name")))
+            if name:
+                props[name] = (device_property.findtext(str(QName(ns1, "Value"))) or '').strip()
+    return props
+
+def parse_l3_evpn_mh_timers(properties):
+    """ Return the EVPN multihoming timers among the device's properties, as EVPN_MH_GLOBAL fields """
+    timers = {}
+    for name, (field, limit) in L3_EVPN_MH_TIMERS.items():
+        if name not in properties:
+            continue
+        value = properties[name]
+        if value.isdigit() and int(value) <= limit:
+            timers[field] = str(int(value))
+        else:
+            print("Warning: ignore %s '%s', it is not a number of seconds up to %d" % (name, value, limit), file=sys.stderr)
+    return timers
+
 def get_l3_evpn_mh_mac(prefix, vni):
     """ Build a locally administered MAC from a three-octet prefix and the 24-bit VNI """
     return '%s:%02x:%02x:%02x' % (prefix, (vni >> 16) & 0xff, (vni >> 8) & 0xff, vni & 0xff)
 
-# Pure-L3 EVPN multihoming: VXLAN tunnel, L3VNI, Ethernet Segments and anycast gateway
-def parse_l3_evpn_mh(results, vni):
+# Pure-L3 EVPN multihoming: VXLAN tunnel, L3VNI, Ethernet Segments, anycast gateway and timers
+def parse_l3_evpn_mh(results, vni, timers):
     lo_addr = None
     for intf in results['LOOPBACK_INTERFACE']:
         if is_ip_prefix_in_key(intf) and intf[0] == 'Loopback0':
@@ -1889,6 +1927,9 @@ def parse_l3_evpn_mh(results, vni):
             'proxy_arp': 'enabled',
             'grat_arp': 'enabled'
         })
+
+    if timers:
+        results['EVPN_MH_GLOBAL'] = {'default': timers}
 
 ###############################################################################
 #
@@ -2698,6 +2739,10 @@ def parse_xml(filename, platform=None, port_config_file=None, asic_name=None, hw
         enable_ip_decap = False
     elif (platform and platform.startswith(('x86_64-nvidia', 'x86_64-mlnx')) and device_type in ('BackEndToRRouter', 'BackEndLeafRouter', 'BackEndSpineRouter') and not is_storage_device):
         enable_ip_decap = False
+    elif results['DEVICE_METADATA']['localhost'].get('subtype') == L3_EVPN_MH_SUBTYPE:
+        # Its hosts' traffic goes over VXLAN; the IP-in-IP decap tunnels conflict with VXLAN's
+        # decap TTL mode on some ASICs (Cisco 8000), and nothing here uses them.
+        enable_ip_decap = False
 
     system_defaults['ip_decap'] = {"status": "enabled" if enable_ip_decap else "disabled"}
 
@@ -2831,7 +2876,8 @@ def parse_xml(filename, platform=None, port_config_file=None, asic_name=None, hw
 
     if results['DEVICE_METADATA']['localhost'].get('subtype') == L3_EVPN_MH_SUBTYPE:
         l3vni = parse_dpg_vni(root, asic_hostname if asic_hostname else hostname)
-        parse_l3_evpn_mh(results, l3vni if l3vni is not None else L3_EVPN_MH_VNI_DEFAULT)
+        parse_l3_evpn_mh(results, l3vni if l3vni is not None else L3_EVPN_MH_VNI_DEFAULT,
+                         parse_l3_evpn_mh_timers(get_device_properties(root, hostname)))
 
     # Enable console management feature for console switch. Leave it out for a
     # BMC, so the platform default from init_cfg.json is not overridden.
