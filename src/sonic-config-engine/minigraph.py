@@ -82,6 +82,10 @@ L3_EVPN_MH_TIMERS = {
     'EvpnMhMacHoldtime': ('mac_holdtime', 86400),
     'EvpnMhNeighHoldtime': ('neigh_holdtime', 86400),
 }
+# SONiC's EVPN multihoming startup delay (sonic-evpn.yang, the HLD and teammgrd, which holds the
+# Ethernet Segment port channels for it), used when the minigraph gives none: zebra's own default
+# is 180 s, and the two must hold the segments for the same time.
+L3_EVPN_MH_STARTUP_DELAY_DEFAULT = 300
 
 # Defination of custom acl table types
 acl_table_type_defination = {
@@ -1928,8 +1932,9 @@ def parse_l3_evpn_mh(results, vni, timers):
             'grat_arp': 'enabled'
         })
 
-    if timers:
-        results['EVPN_MH_GLOBAL'] = {'default': timers}
+    timers = dict(timers)
+    timers.setdefault('startup_delay', str(L3_EVPN_MH_STARTUP_DELAY_DEFAULT))
+    results['EVPN_MH_GLOBAL'] = {'default': timers}
 
 ###############################################################################
 #

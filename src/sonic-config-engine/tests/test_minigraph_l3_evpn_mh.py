@@ -143,8 +143,12 @@ class TestMinigraphL3EvpnMh(TestCase):
             'default': {'startup_delay': '30', 'mac_holdtime': '5', 'neigh_holdtime': '5'}
         })
 
-    def test_l3_evpn_mh_without_timers_leaves_the_defaults(self):
-        self.assertNotIn('EVPN_MH_GLOBAL', self.parse())
+    def test_l3_evpn_mh_without_timers_sets_the_sonic_startup_delay(self):
+        # zebra (180 s) and teammgrd (300 s) default differently, so both get SONiC's.
+        self.assertEqual(self.parse()['EVPN_MH_GLOBAL'], {'default': {'startup_delay': '300'}})
+
+        result = self.parse(properties={'EvpnMhMacHoldtime': '5'})
+        self.assertEqual(result['EVPN_MH_GLOBAL'], {'default': {'mac_holdtime': '5', 'startup_delay': '300'}})
 
     def test_l3_evpn_mh_ignores_timers_out_of_range(self):
         result = self.parse(properties={
@@ -153,7 +157,7 @@ class TestMinigraphL3EvpnMh(TestCase):
             'EvpnMhNeighHoldtime': '86400'
         })
 
-        self.assertEqual(result['EVPN_MH_GLOBAL'], {'default': {'neigh_holdtime': '86400'}})
+        self.assertEqual(result['EVPN_MH_GLOBAL'], {'default': {'neigh_holdtime': '86400', 'startup_delay': '300'}})
 
     def test_l3_evpn_mh_disables_ip_decap(self):
         self.assertEqual(self.parse()['SYSTEM_DEFAULTS']['ip_decap'], {'status': 'disabled'})
@@ -164,7 +168,7 @@ class TestMinigraphL3EvpnMh(TestCase):
 
     def test_l3_evpn_mh_config_is_valid_yang(self):
         yang = utils.YangWrapper()
-        for vni in ('10200', None):
-            with self.subTest(vni=vni):
-                graph = self.write_graph(vni=vni, properties=TIMERS)
+        for vni, properties in (('10200', TIMERS), (None, None)):
+            with self.subTest(vni=vni, properties=properties):
+                graph = self.write_graph(vni=vni, properties=properties)
                 self.assertTrue(yang.validate(['-m', graph, '-p', self.port_config]))
