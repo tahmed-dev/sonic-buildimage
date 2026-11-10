@@ -54,13 +54,13 @@ Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>
  .../topotests/bgp_evpn_l3mh/test_evpn_l3mh.py | 172 +++++++++++++
  zebra/zebra_evpn_mh.c                         |  30 ++-
  zebra/zebra_evpn_mh.h                         |   7 +
- zebra/zebra_evpn_neigh.c                      | 231 +++++++++++++++++-
+ zebra/zebra_evpn_neigh.c                      | 233 +++++++++++++++++-
  zebra/zebra_evpn_neigh.h                      |   3 +-
  zebra/zebra_neigh.c                           |   2 +-
  zebra/zebra_vty.c                             |  13 +
  zebra/zebra_vxlan.c                           |   8 +-
  zebra/zebra_vxlan.h                           |   2 +-
- 12 files changed, 472 insertions(+), 15 deletions(-)
+ 12 files changed, 473 insertions(+), 16 deletions(-)
 
 diff --git a/doc/user/bgp.rst b/doc/user/bgp.rst
 index cd89eb45a1..e71fa68413 100644
@@ -418,7 +418,7 @@ index 58b498036e..7691e2f9db 100644
  extern int zebra_evpn_mh_startup_delay_update(struct vty *vty,
  					      uint32_t duration,
 diff --git a/zebra/zebra_evpn_neigh.c b/zebra/zebra_evpn_neigh.c
-index 5cbd5a6c81..0bb306da1f 100644
+index 5cbd5a6c81..be4a168845 100644
 --- a/zebra/zebra_evpn_neigh.c
 +++ b/zebra/zebra_evpn_neigh.c
 @@ -238,6 +238,37 @@ static void zebra_evpn_l3vni_peer_copy_clear(struct zebra_neigh *n)
@@ -569,6 +569,15 @@ index 5cbd5a6c81..0bb306da1f 100644
  			zebra_evpn_l3vni_remote_neigh_uninstall(n);
  			n->sync_mac_ifindex = bond_ifindex;
  			ZEBRA_NEIGH_SET_INACTIVE(n);
+@@ -955,7 +1032,7 @@ void zebra_evpn_l2vni_neigh_handoff_to_l3(struct zebra_evpn *l2zevpn, struct int
+ 				   macaddr);
+ 
+ 		zebra_evpn_l3vni_local_neigh_update(svi_ifp, br_if, &n->ip, macaddr,
+-						    false /* is_own */,
++						    0 /* not a kernel report */, false /* is_own */,
+ 						    !!CHECK_FLAG(n->flags,
+ 								 ZEBRA_NEIGH_ROUTER_FLAG));
+ 	}
 @@ -1055,6 +1132,15 @@ static bool zebra_evpn_l3vni_sync_mac_user_cb(struct zebra_neigh *n, void *arg)
  	       CHECK_FLAG(n->flags, ZEBRA_NEIGH_REMOTE);
  }
