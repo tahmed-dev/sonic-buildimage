@@ -1,4 +1,4 @@
-From af047f528b1cecb511537bc0acf50d6e76b88146 Mon Sep 17 00:00:00 2001
+From 549f7c68064865b8ee77a222289c8398be865b19 Mon Sep 17 00:00:00 2001
 From: Tamer Ahmed <tamerahmed@microsoft.com>
 Date: Thu, 5 Nov 2026 13:12:24 -0800
 Subject: [PATCH] bgpd, zebra: give dataplane modules the peers of a pure-L3 ES
@@ -37,17 +37,17 @@ Signed-off-by: Tamer Ahmed <tamerahmed@microsoft.com>
  lib/zclient.h          |   1 +
  zebra/kernel_netlink.h |  24 ++++++-
  zebra/zapi_msg.c       |   1 +
- zebra/zebra_evpn_mh.c  | 102 ++++++++++++++++++++++++++++++
+ zebra/zebra_evpn_mh.c  | 103 ++++++++++++++++++++++++++++++
  zebra/zebra_evpn_mh.h  |  18 ++++++
- 10 files changed, 294 insertions(+), 11 deletions(-)
+ 10 files changed, 295 insertions(+), 11 deletions(-)
 
 diff --git a/bgpd/bgp_evpn.c b/bgpd/bgp_evpn.c
-index 80d9a7f0ba..2a5970af16 100644
+index 8b5ce407dc..9ff70063e3 100644
 --- a/bgpd/bgp_evpn.c
 +++ b/bgpd/bgp_evpn.c
-@@ -8163,6 +8163,10 @@ int bgp_evpn_local_l3vni_add(vni_t l3vni, vrf_id_t vrf_id,
- 	 * vrf */
- 	install_routes_for_vrf(bgp_vrf);
+@@ -8193,6 +8193,10 @@ int bgp_evpn_local_l3vni_add(vni_t l3vni, vrf_id_t vrf_id,
+ 	/* RMAC / L3VNI / RD change: refresh IP A-D per-EVI */
+ 	bgp_evpn_es_vrf_ip_ead_update(bgp_vrf);
  
 +	/* The ESRs carry this L3VNI's router MAC in pure-L3 multihoming. */
 +	if (bgp_vrf == bgp_get_evpn())
@@ -56,7 +56,7 @@ index 80d9a7f0ba..2a5970af16 100644
  	return 0;
  }
  
-@@ -8249,6 +8253,10 @@ int bgp_evpn_local_l3vni_del(vni_t l3vni, vrf_id_t vrf_id)
+@@ -8283,6 +8287,10 @@ int bgp_evpn_local_l3vni_del(vni_t l3vni, vrf_id_t vrf_id)
  
  	UNSET_FLAG(bgp_vrf->vrf_flags, BGP_VRF_L3VNI_PREFIX_ROUTES_ONLY);
  
@@ -68,10 +68,10 @@ index 80d9a7f0ba..2a5970af16 100644
  	if (CHECK_FLAG(bgp_vrf->vrf_flags, BGP_VRF_AUTO))
  		bgp_delete(bgp_vrf);
 diff --git a/bgpd/bgp_evpn_mh.c b/bgpd/bgp_evpn_mh.c
-index b6208bb83a..66e99c4a4b 100644
+index 52764d91a5..91948aa272 100644
 --- a/bgpd/bgp_evpn_mh.c
 +++ b/bgpd/bgp_evpn_mh.c
-@@ -114,7 +114,7 @@ static void bgp_evpn_local_type1_evi_route_del(struct bgp *bgp,
+@@ -135,7 +135,7 @@ static void bgp_evpn_local_type1_evi_route_del(struct bgp *bgp,
  static struct bgp_evpn_es_vtep *
  bgp_evpn_es_vtep_add(struct bgp *bgp, struct bgp_evpn_es *es,
  		     struct ipaddr vtep_ip, bool esr, uint8_t df_alg,
@@ -80,7 +80,7 @@ index b6208bb83a..66e99c4a4b 100644
  static enum zclient_send_status bgp_evpn_es_vtep_del(struct bgp *bgp,
  						     struct bgp_evpn_es *es,
  						     struct ipaddr vtep_ip,
-@@ -193,11 +193,13 @@ static int bgp_evpn_es_route_select_install(struct bgp *bgp,
+@@ -224,11 +224,13 @@ static int bgp_evpn_es_route_select_install(struct bgp *bgp,
  	    && !bgp_addpath_is_addpath_used(&bgp->tx_addpath, afi, safi)) {
  		if (bgp_zebra_has_route_changed(old_select)) {
  			struct ipaddr vtep_ip = {};
@@ -95,7 +95,7 @@ index b6208bb83a..66e99c4a4b 100644
  		}
  		UNSET_FLAG(old_select->flags, BGP_PATH_MULTIPATH_CHG);
  		bgp_zebra_clear_route_change_flags(dest);
-@@ -225,10 +227,12 @@ static int bgp_evpn_es_route_select_install(struct bgp *bgp,
+@@ -256,10 +258,12 @@ static int bgp_evpn_es_route_select_install(struct bgp *bgp,
  	if (new_select && new_select->type == ZEBRA_ROUTE_BGP
  			&& new_select->sub_type == BGP_ROUTE_IMPORTED) {
  		struct ipaddr vtep_ip = {};
@@ -109,7 +109,7 @@ index b6208bb83a..66e99c4a4b 100644
  	} else {
  		if (old_select && old_select->type == ZEBRA_ROUTE_BGP &&
  		    old_select->sub_type == BGP_ROUTE_IMPORTED) {
-@@ -714,6 +718,23 @@ int delete_global_ead_evi_routes(struct bgp *bgp, struct bgpevpn *vpn)
+@@ -759,6 +763,23 @@ int delete_global_ead_evi_routes(struct bgp *bgp, struct bgpevpn *vpn)
   * used by default.
   * Reference: draft-ietf-bess-evpn-pref-df
   */
@@ -133,7 +133,7 @@ index b6208bb83a..66e99c4a4b 100644
  /* Build extended community for EVPN ES (type-4) route */
  static void bgp_evpn_type4_route_extcomm_build(struct bgp_evpn_es *es,
  		struct attr *attr)
-@@ -726,6 +747,7 @@ static void bgp_evpn_type4_route_extcomm_build(struct bgp_evpn_es *es,
+@@ -771,6 +792,7 @@ static void bgp_evpn_type4_route_extcomm_build(struct bgp_evpn_es *es,
  	struct ecommunity_val eval_df;
  	bgp_encap_types tnl_type;
  	struct ethaddr mac;
@@ -141,7 +141,7 @@ index b6208bb83a..66e99c4a4b 100644
  
  	/* Encap */
  	tnl_type = BGP_ENCAP_TYPE_VXLAN;
-@@ -756,6 +778,9 @@ static void bgp_evpn_type4_route_extcomm_build(struct bgp_evpn_es *es,
+@@ -801,6 +823,9 @@ static void bgp_evpn_type4_route_extcomm_build(struct bgp_evpn_es *es,
  	bgp_attr_set_ecommunity(
  		attr,
  		ecommunity_merge(bgp_attr_get_ecommunity(attr), &ecom_df));
@@ -151,7 +151,7 @@ index b6208bb83a..66e99c4a4b 100644
  }
  
  /* Create or update local type-4 route */
-@@ -1607,13 +1632,59 @@ static enum zclient_send_status bgp_evpn_es_vtep_re_eval_active(
+@@ -1852,13 +1877,59 @@ static enum zclient_send_status bgp_evpn_es_vtep_re_eval_active(
  	return ret;
  }
  
@@ -212,7 +212,7 @@ index b6208bb83a..66e99c4a4b 100644
  
  	es_vtep = bgp_evpn_es_vtep_find(es, vtep_ip);
  
-@@ -1632,12 +1703,21 @@ bgp_evpn_es_vtep_add(struct bgp *bgp, struct bgp_evpn_es *es,
+@@ -1877,6 +1948,12 @@ bgp_evpn_es_vtep_add(struct bgp *bgp, struct bgp_evpn_es *es,
  			es_vtep->df_pref = df_pref;
  			es_vtep->df_alg = df_alg;
  		}
@@ -225,8 +225,9 @@ index b6208bb83a..66e99c4a4b 100644
  	} else {
  		++es_vtep->evi_cnt;
  	}
- 
- 	*zret = bgp_evpn_es_vtep_re_eval_active(bgp, es_vtep, param_change);
+@@ -1885,6 +1962,9 @@ bgp_evpn_es_vtep_add(struct bgp *bgp, struct bgp_evpn_es *es,
+ 	if (esr)
+ 		bgp_evpn_es_l3_vtep_re_eval(es, &es_vtep->vtep_ip);
  
 +	if (peer_change)
 +		bgp_evpn_es_peers_zsend(es);
@@ -234,7 +235,7 @@ index b6208bb83a..66e99c4a4b 100644
  	return es_vtep;
  }
  
-@@ -1645,7 +1725,9 @@ static enum zclient_send_status
+@@ -1892,7 +1972,9 @@ static enum zclient_send_status
  bgp_evpn_es_vtep_do_del(struct bgp *bgp, struct bgp_evpn_es_vtep *es_vtep,
  			bool esr)
  {
@@ -244,7 +245,7 @@ index b6208bb83a..66e99c4a4b 100644
  	enum zclient_send_status ret = ZCLIENT_SEND_SUCCESS;
  
  	if (BGP_DEBUG(evpn_mh, EVPN_MH_ES))
-@@ -1658,6 +1740,10 @@ bgp_evpn_es_vtep_do_del(struct bgp *bgp, struct bgp_evpn_es_vtep *es_vtep,
+@@ -1905,6 +1987,10 @@ bgp_evpn_es_vtep_do_del(struct bgp *bgp, struct bgp_evpn_es_vtep *es_vtep,
  			es_vtep->df_pref = 0;
  			es_vtep->df_alg = 0;
  		}
@@ -255,8 +256,8 @@ index b6208bb83a..66e99c4a4b 100644
  	} else {
  		if (es_vtep->evi_cnt)
  			--es_vtep->evi_cnt;
-@@ -1666,6 +1752,9 @@ bgp_evpn_es_vtep_do_del(struct bgp *bgp, struct bgp_evpn_es_vtep *es_vtep,
- 	ret = bgp_evpn_es_vtep_re_eval_active(bgp, es_vtep, param_change);
+@@ -1915,6 +2001,9 @@ bgp_evpn_es_vtep_do_del(struct bgp *bgp, struct bgp_evpn_es_vtep *es_vtep,
+ 		bgp_evpn_es_l3_vtep_re_eval(es_vtep->es, &es_vtep->vtep_ip);
  	bgp_evpn_es_vtep_free(es_vtep);
  
 +	if (peer_change)
@@ -265,7 +266,7 @@ index b6208bb83a..66e99c4a4b 100644
  	return ret;
  }
  
-@@ -2582,6 +2671,9 @@ int bgp_evpn_local_es_add(struct bgp *bgp, esi_t *esi, struct ipaddr originator_
+@@ -2914,6 +3003,9 @@ int bgp_evpn_local_es_add(struct bgp *bgp, esi_t *esi, struct ipaddr originator_
  		bgp_evpn_type4_remote_routes_import(bgp, es,
  				true /* install */);
  
@@ -275,7 +276,7 @@ index b6208bb83a..66e99c4a4b 100644
  	/* create and advertise EAD-EVI routes for the ES -
  	 * XXX - till an ES-EVI reference is created there is really nothing to
  	 * advertise
-@@ -2602,6 +2694,30 @@ int bgp_evpn_local_es_add(struct bgp *bgp, esi_t *esi, struct ipaddr originator_
+@@ -2936,6 +3028,30 @@ int bgp_evpn_local_es_add(struct bgp *bgp, esi_t *esi, struct ipaddr originator_
  	return 0;
  }
  
@@ -306,7 +307,7 @@ index b6208bb83a..66e99c4a4b 100644
  static void bgp_evpn_es_json_frag_fill(json_object *json_frags,
  				       struct bgp_evpn_es *es)
  {
-@@ -2692,6 +2808,9 @@ static void bgp_evpn_es_json_vtep_fill(json_object *json_vteps,
+@@ -3026,6 +3142,9 @@ static void bgp_evpn_es_json_vtep_fill(json_object *json_vteps,
  				json_vtep_entry, "dfAlgorithm",
  				evpn_es_df_alg2str(es_vtep->df_alg, alg_buf,
  						   sizeof(alg_buf)));
@@ -316,7 +317,7 @@ index b6208bb83a..66e99c4a4b 100644
  		}
  	}
  
-@@ -2719,13 +2838,15 @@ static void bgp_evpn_es_vteps_show_detail(struct vty *vty,
+@@ -3053,13 +3172,15 @@ static void bgp_evpn_es_vteps_show_detail(struct vty *vty,
  
  		vty_out(vty, "  %pIA flags: %s", &es_vtep->vtep_ip, vtep_flag_str);
  
@@ -336,7 +337,7 @@ index b6208bb83a..66e99c4a4b 100644
  	}
  }
  
-@@ -3675,7 +3796,7 @@ bgp_evpn_es_evi_vtep_re_eval_active(struct bgp *bgp,
+@@ -4896,7 +5017,7 @@ bgp_evpn_es_evi_vtep_re_eval_active(struct bgp *bgp,
  		evi_vtep->es_vtep =
  			bgp_evpn_es_vtep_add(bgp, evi_vtep->es_evi->es,
  					     evi_vtep->vtep_ip, false /*esr*/,
@@ -346,10 +347,10 @@ index b6208bb83a..66e99c4a4b 100644
  		if (evi_vtep->es_vtep) {
  			ret = bgp_evpn_es_vtep_do_del(bgp, evi_vtep->es_vtep,
 diff --git a/bgpd/bgp_evpn_mh.h b/bgpd/bgp_evpn_mh.h
-index 5268422535..5b4dde0b0d 100644
+index 24733f6af6..48b5c9af02 100644
 --- a/bgpd/bgp_evpn_mh.h
 +++ b/bgpd/bgp_evpn_mh.h
-@@ -172,6 +172,9 @@ struct bgp_evpn_es_vtep {
+@@ -183,6 +183,9 @@ struct bgp_evpn_es_vtep {
  	uint8_t df_alg;
  	uint16_t df_pref;
  
@@ -359,30 +360,30 @@ index 5268422535..5b4dde0b0d 100644
  	/* memory used for adding the entry to es->es_vtep_list */
  	struct listnode es_listnode;
  };
-@@ -428,6 +431,7 @@ bgp_evpn_remote_es_evi_del(struct bgp *bgp, struct bgpevpn *vpn,
+@@ -520,6 +523,7 @@ bgp_evpn_remote_es_evi_del(struct bgp *bgp, struct bgpevpn *vpn,
  			   const struct prefix_evpn *p,
  			   struct bgp_path_info *pi);
  extern void bgp_evpn_mh_init(void);
 +extern void bgp_evpn_es_peer_rmac_refresh(void);
  extern void bgp_evpn_mh_finish(void);
+ extern void bgp_evpn_mh_bpp_replay(void);
  extern void bgp_evpn_es_cleanup_routes(struct bgp *bgp);
- void bgp_evpn_vni_es_init(struct bgpevpn *vpn);
 diff --git a/bgpd/bgp_evpn_vty.c b/bgpd/bgp_evpn_vty.c
-index ddb7066b4e..948321b007 100644
+index 717f40196e..51f50f7b2e 100644
 --- a/bgpd/bgp_evpn_vty.c
 +++ b/bgpd/bgp_evpn_vty.c
-@@ -3798,6 +3798,7 @@ static void evpn_unset_advertise_subnet(struct bgp *bgp, struct bgpevpn *vpn)
- static void evpn_set_advertise_all_vni(struct bgp *bgp, bool l3vni_neigh)
+@@ -3799,6 +3799,7 @@ static void evpn_set_advertise_all_vni(struct bgp *bgp, bool l3vni_neigh)
  {
  	bool reimport = l3vni_neigh && !bgp->advertise_l3vni_neigh;
+ 	bool flush_ip_ead = !l3vni_neigh && bgp->advertise_l3vni_neigh;
 +	bool rmac_change = l3vni_neigh != !!bgp->advertise_l3vni_neigh;
  
  	bgp->advertise_all_vni = 1;
  	bgp->advertise_l3vni_neigh = l3vni_neigh;
-@@ -3807,6 +3808,10 @@ static void evpn_set_advertise_all_vni(struct bgp *bgp, bool l3vni_neigh)
- 	/* After the zapi enable so zebra accepts the synced neighbors. */
- 	if (reimport)
- 		bgp_evpn_l3vni_neigh_reimport(NULL);
+@@ -3811,6 +3812,10 @@ static void evpn_set_advertise_all_vni(struct bgp *bgp, bool l3vni_neigh)
+ 		bgp_evpn_ip_ead_reimport();
+ 	} else if (flush_ip_ead)
+ 		bgp_evpn_ip_ead_flush_all();
 +
 +	/* The ESRs carry the router MAC only in pure-L3 multihoming. */
 +	if (rmac_change)
@@ -391,27 +392,27 @@ index ddb7066b4e..948321b007 100644
  
  /*
 diff --git a/lib/log.c b/lib/log.c
-index 6c35387e9c..369d96dc76 100644
+index a46b2c9b24..f9f8b2fc76 100644
 --- a/lib/log.c
 +++ b/lib/log.c
-@@ -464,7 +464,8 @@ static const struct zebra_desc_table command_types[] = {
- 	DESC_ENTRY(ZEBRA_TC_FILTER_ADD),
- 	DESC_ENTRY(ZEBRA_TC_FILTER_DELETE),
+@@ -466,7 +466,8 @@ static const struct zebra_desc_table command_types[] = {
  	DESC_ENTRY(ZEBRA_OPAQUE_NOTIFY),
--	DESC_ENTRY(ZEBRA_SRV6_SID_NOTIFY)
-+	DESC_ENTRY(ZEBRA_SRV6_SID_NOTIFY),
+ 	DESC_ENTRY(ZEBRA_SRV6_SID_NOTIFY),
+ 	DESC_ENTRY(ZEBRA_EVPN_BPP_PEER_ADD),
+-	DESC_ENTRY(ZEBRA_EVPN_BPP_PEER_DEL)
++	DESC_ENTRY(ZEBRA_EVPN_BPP_PEER_DEL),
 +	DESC_ENTRY(ZEBRA_EVPN_ES_PEERS)
  };
  #undef DESC_ENTRY
  
 diff --git a/lib/zclient.h b/lib/zclient.h
-index 7b89bf3d99..380b8a1485 100644
+index 3362d96723..9982898d44 100644
 --- a/lib/zclient.h
 +++ b/lib/zclient.h
-@@ -238,6 +238,7 @@ typedef enum {
- 	ZEBRA_TC_FILTER_DELETE,
- 	ZEBRA_OPAQUE_NOTIFY,
+@@ -240,6 +240,7 @@ typedef enum {
  	ZEBRA_SRV6_SID_NOTIFY,
+ 	ZEBRA_EVPN_BPP_PEER_ADD,
+ 	ZEBRA_EVPN_BPP_PEER_DEL,
 +	ZEBRA_EVPN_ES_PEERS,
  } zebra_message_types_t;
  /* Zebra message types. Please update the corresponding
@@ -459,22 +460,22 @@ index a85d0d095b..f1c7d315c1 100644
  #define FPM_SHL_IPV6_ADDR 2
  #define FPM_SHL_LAST FPM_SHL_IPV6_ADDR
 diff --git a/zebra/zapi_msg.c b/zebra/zapi_msg.c
-index dd61d46935..77dcef5587 100644
+index 07c022fb3f..2140a4cded 100644
 --- a/zebra/zapi_msg.c
 +++ b/zebra/zapi_msg.c
-@@ -4232,6 +4232,7 @@ void (*const zserv_handlers[])(ZAPI_HANDLER_ARGS) = {
- 	[ZEBRA_TC_CLASS_DELETE] = zread_tc_class,
- 	[ZEBRA_TC_FILTER_ADD] = zread_tc_filter,
+@@ -4234,6 +4234,7 @@ void (*const zserv_handlers[])(ZAPI_HANDLER_ARGS) = {
  	[ZEBRA_TC_FILTER_DELETE] = zread_tc_filter,
+ 	[ZEBRA_EVPN_BPP_PEER_ADD] = zebra_evpn_proc_bpp_peer,
+ 	[ZEBRA_EVPN_BPP_PEER_DEL] = zebra_evpn_proc_bpp_peer,
 +	[ZEBRA_EVPN_ES_PEERS] = zebra_evpn_proc_es_peers,
  };
  
  /*
 diff --git a/zebra/zebra_evpn_mh.c b/zebra/zebra_evpn_mh.c
-index 91a05b7131..e3c3dda806 100644
+index 467faecef3..9c205eb661 100644
 --- a/zebra/zebra_evpn_mh.c
 +++ b/zebra/zebra_evpn_mh.c
-@@ -50,6 +50,9 @@ DEFINE_MTYPE_STATIC(ZEBRA, ZMH_INFO, "MH global info");
+@@ -52,6 +52,9 @@ DEFINE_MTYPE_STATIC(ZEBRA, ZMH_INFO, "MH global info");
  DEFINE_MTYPE_STATIC(ZEBRA, ZES_VTEP, "VTEP attached to the ES");
  DEFINE_MTYPE_STATIC(ZEBRA, L2_NH, "L2 nexthop");
  DEFINE_MTYPE_STATIC(ZEBRA, MH_VTEP, "EVPN MH peer VTEP");
@@ -484,7 +485,7 @@ index 91a05b7131..e3c3dda806 100644
  
  static void zebra_evpn_es_get_one_base_evpn(void);
  static void zebra_evpn_l3vni_readvertise_bd_neighbors(struct zebra_evpn_access_bd *acc_bd);
-@@ -2253,6 +2256,7 @@ static void zebra_evpn_es_free(struct zebra_evpn_es **esp)
+@@ -2340,6 +2343,7 @@ static void zebra_evpn_es_free(struct zebra_evpn_es **esp)
  	list_delete(&es->es_evi_list);
  	list_delete(&es->es_vtep_list);
  	list_delete(&es->mac_list);
@@ -492,8 +493,8 @@ index 91a05b7131..e3c3dda806 100644
  
  	/* remove from the VNI-ESI rb tree */
  	RB_REMOVE(zebra_es_rb_head, &zmh_info->es_rb_tree, es);
-@@ -2675,6 +2679,35 @@ static void zebra_evpn_es_local_info_set(struct zebra_evpn_es *es,
- 	zebra_evpn_l3vni_readvertise_acc_port(zif->ifp);
+@@ -2769,6 +2773,35 @@ static void zebra_evpn_es_local_info_set(struct zebra_evpn_es *es,
+ 	zebra_evpn_bpp_if_update(zif);
  }
  
 +/* Take over peers (cnt entries, allocated with MTYPE_ZES_PEERS) as the peers of
@@ -528,7 +529,7 @@ index 91a05b7131..e3c3dda806 100644
  static void zebra_evpn_es_local_info_clear(struct zebra_evpn_es **esp)
  {
  	struct zebra_if *zif;
-@@ -2711,6 +2744,9 @@ static void zebra_evpn_es_local_info_clear(struct zebra_evpn_es **esp)
+@@ -2805,6 +2838,9 @@ static void zebra_evpn_es_local_info_clear(struct zebra_evpn_es **esp)
  	if (!dplane_updated)
  		zebra_evpn_es_br_port_dplane_clear(es);
  
@@ -538,8 +539,8 @@ index 91a05b7131..e3c3dda806 100644
  	/* clear the es from the parent interface */
  	zif->es_info.es = NULL;
  	es->zif = NULL;
-@@ -2955,6 +2991,51 @@ stream_failure:
- 	return;
+@@ -3080,6 +3116,52 @@ void zebra_evpn_proc_bpp_peer(ZAPI_HANDLER_ARGS)
+ 	zebra_evpn_bpp_peer_update(&peer, add);
  }
  
 +/* BGP's list of the peers of a local ES that carry their router MAC on their
@@ -587,10 +588,11 @@ index 91a05b7131..e3c3dda806 100644
 +	XFREE(MTYPE_ZES_PEERS, peers);
 +}
 +
++
  void zebra_evpn_es_mac_deref_entry(struct zebra_mac *mac)
  {
  	struct zebra_evpn_es *es = mac->es;
-@@ -3529,6 +3610,7 @@ static void zebra_evpn_es_show_entry_detail(struct vty *vty,
+@@ -3664,6 +3746,7 @@ static void zebra_evpn_es_show_entry_detail(struct vty *vty,
  	struct zebra_evpn_es_vtep *es_vtep;
  	struct listnode	*node;
  	char thread_buf[EVENT_TIMER_STRLEN];
@@ -598,7 +600,7 @@ index 91a05b7131..e3c3dda806 100644
  
  	if (json) {
  		json_object *json_vteps;
-@@ -3582,6 +3664,20 @@ static void zebra_evpn_es_show_entry_detail(struct vty *vty,
+@@ -3717,6 +3800,20 @@ static void zebra_evpn_es_show_entry_detail(struct vty *vty,
  			zebra_evpn_es_json_vtep_fill(es, json_vteps);
  			json_object_object_add(json, "vteps", json_vteps);
  		}
@@ -619,7 +621,7 @@ index 91a05b7131..e3c3dda806 100644
  	} else {
  		type_str[0] = '\0';
  		if (es->flags & ZEBRA_EVPNES_LOCAL)
-@@ -3635,6 +3731,12 @@ static void zebra_evpn_es_show_entry_detail(struct vty *vty,
+@@ -3770,6 +3867,12 @@ static void zebra_evpn_es_show_entry_detail(struct vty *vty,
  			vty_out(vty, " nh: %u\n",
  				es_vtep->nh ? es_vtep->nh->nh_id : 0);
  		}
@@ -633,10 +635,10 @@ index 91a05b7131..e3c3dda806 100644
  		vty_out(vty, "\n");
  	}
 diff --git a/zebra/zebra_evpn_mh.h b/zebra/zebra_evpn_mh.h
-index 4836009193..ec480ed3c6 100644
+index 7691e2f9db..4fc6a43f3a 100644
 --- a/zebra/zebra_evpn_mh.h
 +++ b/zebra/zebra_evpn_mh.h
-@@ -82,6 +82,12 @@ struct zebra_evpn_es {
+@@ -88,6 +88,12 @@ struct zebra_evpn_es {
  	 */
  	uint16_t df_pref;
  
@@ -649,7 +651,7 @@ index 4836009193..ec480ed3c6 100644
  	/* When a new ES is configured it is held in a non-DF state
  	 * for 3 seconds. This allows the peer Type-4 routes to be
  	 * imported before running the DF election.
-@@ -90,6 +96,17 @@ struct zebra_evpn_es {
+@@ -96,6 +102,17 @@ struct zebra_evpn_es {
  	struct event *df_delay_timer;
  };
  RB_HEAD(zebra_es_rb_head, zebra_evpn_es);
@@ -667,10 +669,10 @@ index 4836009193..ec480ed3c6 100644
  RB_PROTOTYPE(zebra_es_rb_head, zebra_evpn_es, rb_node, zebra_es_rb_cmp);
  
  /* ES per-EVI info
-@@ -436,6 +453,7 @@ extern void zebra_evpn_es_show_esi(struct vty *vty, bool uj, esi_t *esi);
- extern void zebra_evpn_mh_vtep_show(struct vty *vty, bool uj);
- extern void zebra_evpn_update_all_es(struct zebra_evpn *zevpn);
- extern void zebra_evpn_proc_remote_es(ZAPI_HANDLER_ARGS);
+@@ -474,6 +491,7 @@ extern void zebra_evpn_proc_remote_es(struct zserv *client, struct zmsghdr *hdr,
+ 				      struct stream *msg, struct zebra_vrf *zvrf);
+ extern void zebra_evpn_proc_bpp_peer(struct zserv *client, struct zmsghdr *hdr, struct stream *msg,
+ 				     struct zebra_vrf *zvrf);
 +extern void zebra_evpn_proc_es_peers(ZAPI_HANDLER_ARGS);
  int zebra_evpn_remote_es_add(const esi_t *esi, struct ipaddr *vtep_ip, bool esr_rxed,
  			     uint8_t df_alg, uint16_t df_pref);

@@ -1,4 +1,4 @@
-From bb839d043135420b855cd4d26bf7d485301bd892 Mon Sep 17 00:00:00 2001
+From 0acbbf80412123225fd40ec18a3516fd05f535f7 Mon Sep 17 00:00:00 2001
 From: Tamer Ahmed <tamerahmed@microsoft.com>
 Date: Tue, 3 Nov 2026 15:49:39 -0800
 Subject: [PATCH] zebra: flush a bridge port's extern_learn MACs in a VLAN it
@@ -145,10 +145,10 @@ index 591cdcd67a..6d3a1fa9df 100644
 +
  #endif /* !HAVE_NETLINK */
 diff --git a/zebra/zebra_l2.c b/zebra/zebra_l2.c
-index 0fa7353336..4bb665bc8f 100644
+index 75761906df..5b8aa30b1a 100644
 --- a/zebra/zebra_l2.c
 +++ b/zebra/zebra_l2.c
-@@ -591,5 +591,12 @@ void zebra_vlan_mbr_re_eval(struct interface *ifp, bitfield_t old_vlan_bitmap)
+@@ -600,6 +600,13 @@ void zebra_vlan_mbr_re_eval(struct interface *ifp, bitfield_t old_vlan_bitmap)
  	/* any bits remaining in the old vlan bitmap are stale references */
  	bf_for_each_set_bit(old_vlan_bitmap, vid, IF_VLAN_BITMAP_MAX) {
  		zebra_evpn_vl_mbr_deref(vid, zif);
@@ -160,7 +160,8 @@ index 0fa7353336..4bb665bc8f 100644
 +		    !IS_ZEBRA_IF_VXLAN(ifp))
 +			kernel_flush_vlan_macfdb(ifp, vid);
  	}
- }
+ 
+ 	zebra_evpn_bpp_if_update(zif);
 -- 
 2.43.0
 
