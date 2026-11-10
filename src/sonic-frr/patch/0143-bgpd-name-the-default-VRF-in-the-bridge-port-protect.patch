@@ -1,0 +1,34 @@
+From 629d61314a657c2f2216b0211f7a94bd1bc8da0d Mon Sep 17 00:00:00 2001
+From: Tamer Ahmed <tamerahmed@microsoft.com>
+Date: Tue, 10 Nov 2026 14:38:09 -0800
+Subject: [PATCH] bgpd: name the default VRF in the bridge-port protection
+ missing list
+
+bgp_evpn_es_l3_vtep_compute() lists the VRFs in which an ES peer is not
+yet active by each VRF's name, which is NULL for the default VRF. So
+"show bgp l2vpn evpn es-vrf <esi> detail", and the es-vrf JSON, crashed
+bgpd in strlen() whenever a peer had not sent its IP EAD routes. Use
+the pretty name, as the rest of that output does.
+
+Signed-off-by: Tamer Ahmed <tamerahmed@microsoft.com>
+Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>
+---
+ bgpd/bgp_evpn_mh.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/bgpd/bgp_evpn_mh.c b/bgpd/bgp_evpn_mh.c
+index 91948aa272..4992284408 100644
+--- a/bgpd/bgp_evpn_mh.c
++++ b/bgpd/bgp_evpn_mh.c
+@@ -4161,7 +4161,7 @@ static bool bgp_evpn_es_l3_vtep_compute(struct bgp_evpn_es *es, const struct ipa
+ 			continue;
+ 		eligible = false;
+ 		if (missing)
+-			json_array_string_add(missing, es_vrf->bgp_vrf->name);
++			json_array_string_add(missing, es_vrf->bgp_vrf->name_pretty);
+ 	}
+ 
+ 	return ready && eligible;
+-- 
+2.43.0
+
