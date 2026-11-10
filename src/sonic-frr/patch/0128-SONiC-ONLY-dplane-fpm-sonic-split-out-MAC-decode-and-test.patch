@@ -34,12 +34,13 @@ diff --git a/zebra/subdir.am b/zebra/subdir.am
 index 9b86d2c5b7..f52ba6c928 100644
 --- a/zebra/subdir.am
 +++ b/zebra/subdir.am
-@@ -247,7 +247,7 @@ endif
+@@ -247,8 +247,8 @@ endif
  
  module_LTLIBRARIES += zebra/dplane_fpm_sonic.la
  
--zebra_dplane_fpm_sonic_la_SOURCES = zebra/dplane_fpm_sonic.c
-+zebra_dplane_fpm_sonic_la_SOURCES = zebra/dplane_fpm_sonic.c zebra/fpm_mac.c
+-zebra_dplane_fpm_sonic_la_SOURCES = zebra/dplane_fpm_sonic.c \
++zebra_dplane_fpm_sonic_la_SOURCES = zebra/dplane_fpm_sonic.c zebra/fpm_mac.c \
+ 	zebra/bridge_port_protection.h
  zebra_dplane_fpm_sonic_la_LDFLAGS = $(MODULE_LDFLAGS)
  zebra_dplane_fpm_sonic_la_LIBADD  = -lnexthopgroup
  

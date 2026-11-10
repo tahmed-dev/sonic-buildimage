@@ -713,7 +713,7 @@ static void test_es_peers_encode(void)
 				      RTA_SPACE(sizeof(kEsIfname)) +
 				      2 * RTA_SPACE(sizeof(struct fpm_es_peer)));
 	CU_ASSERT_EQUAL(m.n.nlmsg_type, FPM_ES_PEERS_ADD);
-	CU_ASSERT_EQUAL(m.n.nlmsg_type, 150);
+	CU_ASSERT_EQUAL(m.n.nlmsg_type, 161);
 	CU_ASSERT_EQUAL(m.n.nlmsg_flags,
 			NLM_F_REQUEST | NLM_F_CREATE | NLM_F_REPLACE);
 	CU_ASSERT_EQUAL(m.n.nlmsg_seq, 0);
@@ -753,7 +753,7 @@ static void test_es_peers_encode_delete(void)
 			NLMSG_SPACE(sizeof(int)) +
 				RTA_SPACE(sizeof(kEsIfname)));
 	CU_ASSERT_EQUAL(m.n.nlmsg_type, FPM_ES_PEERS_DEL);
-	CU_ASSERT_EQUAL(m.n.nlmsg_type, 151);
+	CU_ASSERT_EQUAL(m.n.nlmsg_type, 162);
 	CU_ASSERT_EQUAL(m.n.nlmsg_flags, NLM_F_REQUEST);
 	CU_ASSERT_EQUAL(m.ifindex, 42);
 

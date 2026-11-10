@@ -10,6 +10,7 @@ SONIC_FRR_MODULE_FILES = \
 	dplane_fpm_sonic/dplane_fpm_sonic.c \
 	dplane_fpm_sonic/fpm_mac.c \
 	dplane_fpm_sonic/fpm_mac.h \
+	dplane_fpm_sonic/bridge_port_protection.h \
 	dplane_fpm_sonic/sonic_frr_redis_interface.c \
 	dplane_fpm_sonic/sonic_frr_redis_interface.h
 SONIC_FRR_TEST_FILES = \

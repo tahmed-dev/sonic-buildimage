@@ -1,4 +1,4 @@
-From 549f7c68064865b8ee77a222289c8398be865b19 Mon Sep 17 00:00:00 2001
+From f099795b1fd8c9b6670595d955a0628ffe59da7f Mon Sep 17 00:00:00 2001
 From: Tamer Ahmed <tamerahmed@microsoft.com>
 Date: Thu, 5 Nov 2026 13:12:24 -0800
 Subject: [PATCH] bgpd, zebra: give dataplane modules the peers of a pure-L3 ES
@@ -35,11 +35,11 @@ Signed-off-by: Tamer Ahmed <tamerahmed@microsoft.com>
  bgpd/bgp_evpn_vty.c    |   5 ++
  lib/log.c              |   3 +-
  lib/zclient.h          |   1 +
- zebra/kernel_netlink.h |  24 ++++++-
+ zebra/kernel_netlink.h |  22 +++++++
  zebra/zapi_msg.c       |   1 +
  zebra/zebra_evpn_mh.c  | 103 ++++++++++++++++++++++++++++++
  zebra/zebra_evpn_mh.h  |  18 ++++++
- 10 files changed, 295 insertions(+), 11 deletions(-)
+ 10 files changed, 294 insertions(+), 10 deletions(-)
 
 diff --git a/bgpd/bgp_evpn.c b/bgpd/bgp_evpn.c
 index 8b5ce407dc..9ff70063e3 100644
@@ -418,28 +418,26 @@ index 3362d96723..9982898d44 100644
  /* Zebra message types. Please update the corresponding
   * command_types array with any changes!
 diff --git a/zebra/kernel_netlink.h b/zebra/kernel_netlink.h
-index a85d0d095b..f1c7d315c1 100644
+index b1a84923ef..186263c9d8 100644
 --- a/zebra/kernel_netlink.h
 +++ b/zebra/kernel_netlink.h
-@@ -52,7 +52,15 @@ typedef enum {
- 	 * neither side may depend on its position.
- 	 */
- 	RTM_FPM_MAC_REPLAY_END = 149,
--	RTM_FPM_LAST = RTM_FPM_MAC_REPLAY_END,
+@@ -64,6 +64,14 @@ typedef enum {
+ enum {
+ 	/* End of a MAC replay generation. nlmsg_seq carries the generation. */
+ 	RTM_FPM_MAC_REPLAY_END = 160,
 +	/*
 +	 * The peers of a local Ethernet Segment, with their router MAC (pure-L3
 +	 * multihoming): struct evpn_es_peers_msg, the FPM_EVPN_ES_PEER_IFNAME
 +	 * attribute, then one FPM_EVPN_ES_PEER attribute per peer. DEL carries
-+	 * no peer. Pinned like the above.
++	 * no peer.
 +	 */
-+	RTM_FPM_ADD_EVPN_ES_PEERS = 150,
-+	RTM_FPM_DEL_EVPN_ES_PEERS = 151,
-+	RTM_FPM_LAST = RTM_FPM_DEL_EVPN_ES_PEERS,
- 	RTM_FPM_MAX = RTM_FPM_LAST
- } rtm_fpm_msg_types_et;
++	RTM_FPM_ADD_EVPN_ES_PEERS = 161,
++	RTM_FPM_DEL_EVPN_ES_PEERS = 162,
+ };
  
-@@ -72,6 +80,20 @@ struct evpn_backup_nhg_msg {
- 	int ebnm_backup_nhg_id;
+ struct evpn_shl_msg {
+@@ -82,6 +90,20 @@ struct evpn_backup_nhg_msg {
+ 	uint32_t ebnm_backup_nhg_id;
  };
  
 +struct evpn_es_peers_msg {
@@ -456,9 +454,9 @@ index a85d0d095b..f1c7d315c1 100644
 +	uint8_t addr[16]; /* VTEP IP; 4 bytes used for AF_INET */
 +};
 +
- #define FPM_SHL_IPV4_ADDR 1
- #define FPM_SHL_IPV6_ADDR 2
- #define FPM_SHL_LAST FPM_SHL_IPV6_ADDR
+ /* Protection Member/Group use FPM only. Kernel L2 NH/NHG messages
+  * remain on kernel netlink; producers preserve complete tagged IDs.
+  */
 diff --git a/zebra/zapi_msg.c b/zebra/zapi_msg.c
 index 07c022fb3f..2140a4cded 100644
 --- a/zebra/zapi_msg.c

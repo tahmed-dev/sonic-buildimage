@@ -163,8 +163,8 @@ extern size_t fpm_mac_pin_encode(const struct fpm_mac_pin *pin, bool del,
  * fpm_evpn_es_peer (zebra/kernel_netlink.h), repeated to keep this file free of
  * zebra headers; sonic-swss repeats them in fpmsyncd/fpm/fpm.h.
  */
-#define FPM_ES_PEERS_ADD 150
-#define FPM_ES_PEERS_DEL 151
+#define FPM_ES_PEERS_ADD 161
+#define FPM_ES_PEERS_DEL 162
 #define FPM_ES_PEER_ATTR 1
 #define FPM_ES_PEER_IFNAME_ATTR 2
 #define FPM_ES_PEERS_MAX 10	/* ES_VTEP_MAX_CNT */
