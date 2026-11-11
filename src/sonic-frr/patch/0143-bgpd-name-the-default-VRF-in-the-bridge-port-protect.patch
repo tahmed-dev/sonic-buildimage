@@ -1,26 +1,27 @@
-From 629d61314a657c2f2216b0211f7a94bd1bc8da0d Mon Sep 17 00:00:00 2001
+From d10b7258c26afe7dd1641e656d3c496dbbbc42e7 Mon Sep 17 00:00:00 2001
 From: Tamer Ahmed <tamerahmed@microsoft.com>
 Date: Tue, 10 Nov 2026 14:38:09 -0800
 Subject: [PATCH] bgpd: name the default VRF in the bridge-port protection
- missing list
+ es-vrf output
 
 bgp_evpn_es_l3_vtep_compute() lists the VRFs in which an ES peer is not
-yet active by each VRF's name, which is NULL for the default VRF. So
-"show bgp l2vpn evpn es-vrf <esi> detail", and the es-vrf JSON, crashed
-bgpd in strlen() whenever a peer had not sent its IP EAD routes. Use
-the pretty name, as the rest of that output does.
+yet active by each VRF's name, and the es-vrf JSON names each entry's
+VRF the same way, but the default VRF's name is NULL. So
+"show bgp l2vpn evpn es-vrf <esi> detail" and the es-vrf JSON crashed
+bgpd in strlen(), and the text output showed "(null)". Use the pretty
+name, as the rest of that output does.
 
 Signed-off-by: Tamer Ahmed <tamerahmed@microsoft.com>
 Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>
 ---
- bgpd/bgp_evpn_mh.c | 2 +-
- 1 file changed, 1 insertion(+), 1 deletion(-)
+ bgpd/bgp_evpn_mh.c | 13 +++++++------
+ 1 file changed, 7 insertions(+), 6 deletions(-)
 
 diff --git a/bgpd/bgp_evpn_mh.c b/bgpd/bgp_evpn_mh.c
-index 91948aa272..4992284408 100644
+index d4a112a071..f457c7baeb 100644
 --- a/bgpd/bgp_evpn_mh.c
 +++ b/bgpd/bgp_evpn_mh.c
-@@ -4161,7 +4161,7 @@ static bool bgp_evpn_es_l3_vtep_compute(struct bgp_evpn_es *es, const struct ipa
+@@ -4167,7 +4167,7 @@ static bool bgp_evpn_es_l3_vtep_compute(struct bgp_evpn_es *es, const struct ipa
  			continue;
  		eligible = false;
  		if (missing)
@@ -29,6 +30,45 @@ index 91948aa272..4992284408 100644
  	}
  
  	return ready && eligible;
+@@ -4722,7 +4722,7 @@ void bgp_evpn_ip_ead_flush_all(void)
+ static void bgp_evpn_es_vrf_json_identity(json_object *json, const struct bgp_evpn_es_vrf *es_vrf)
+ {
+ 	json_object_string_add(json, "esi", es_vrf->es->esi_str);
+-	json_object_string_add(json, "vrf", es_vrf->bgp_vrf->name);
++	json_object_string_add(json, "vrf", es_vrf->bgp_vrf->name_pretty);
+ }
+ 
+ static void bgp_evpn_es_vrf_show_summary(struct vty *vty, struct bgp_evpn_es_vrf *es_vrf,
+@@ -4764,7 +4764,7 @@ static void bgp_evpn_es_vrf_show_summary(struct vty *vty, struct bgp_evpn_es_vrf
+ 		strlcpy(ipv6_nhg, "-", sizeof(ipv6_nhg));
+ 
+ 	vty_out(vty, "%-30s %-15s %-10s %-5s %-10s %-10s %-11u %u\n", es_vrf->es->esi_str,
+-		es_vrf->bgp_vrf->name, nhg_active ? "yes" : "no", l3mh ? "yes" : "no", ipv4_nhg,
++		es_vrf->bgp_vrf->name_pretty, nhg_active ? "yes" : "no", l3mh ? "yes" : "no", ipv4_nhg,
+ 		ipv6_nhg, es_vrf->ref_cnt, es_vrf->l3_ref_cnt);
+ }
+ 
+@@ -4779,8 +4779,9 @@ static void bgp_evpn_es_vrf_show_drop_counters(struct vty *vty, struct bgp_evpn_
+ 		return;
+ 	}
+ 
+-	vty_out(vty, "%-30s %-15s %-14u %-12u %u\n", es_vrf->es->esi_str, es_vrf->bgp_vrf->name,
+-		es_vrf->ip_ead_drop_label, es_vrf->ip_ead_drop_rmac, es_vrf->ip_ead_drop_non_aa);
++	vty_out(vty, "%-30s %-15s %-14u %-12u %u\n", es_vrf->es->esi_str,
++		es_vrf->bgp_vrf->name_pretty, es_vrf->ip_ead_drop_label, es_vrf->ip_ead_drop_rmac,
++		es_vrf->ip_ead_drop_non_aa);
+ }
+ 
+ static void bgp_evpn_es_vrf_show_ip_ad_vteps(struct vty *vty, struct bgp_evpn_es_vrf *es_vrf,
+@@ -4793,7 +4794,7 @@ static void bgp_evpn_es_vrf_show_ip_ad_vteps(struct vty *vty, struct bgp_evpn_es
+ 		bgp_evpn_es_vrf_json_identity(json, es_vrf);
+ 		json_vteps = json_object_new_array();
+ 	} else {
+-		vty_out(vty, "%-30s %s\n", es_vrf->es->esi_str, es_vrf->bgp_vrf->name);
++		vty_out(vty, "%-30s %s\n", es_vrf->es->esi_str, es_vrf->bgp_vrf->name_pretty);
+ 		vty_out(vty, "  %-39s %-9s %-8s %-6s %s\n", "Remote-VTEP", "IP-AD-EVI", "IP-AD-ES",
+ 			"Active", "RMAC");
+ 	}
 -- 
 2.43.0
 
