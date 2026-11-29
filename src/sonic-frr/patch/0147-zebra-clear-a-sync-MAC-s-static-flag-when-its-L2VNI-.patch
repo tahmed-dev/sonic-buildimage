@@ -1,7 +1,7 @@
-From 747c06c3d1e121d53f2aea6fd2b27f974e6c6cf5 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Tamer Ahmed <tamerahmed@microsoft.com>
 Date: Mon, 9 Nov 2026 10:16:11 -0800
-Subject: [PATCH] zebra: clear a sync MAC's static flag when its L2VNI is
+Subject: [PATCH 7/7] zebra: clear a sync MAC's static flag when its L2VNI is
  removed
 
 When zebra deletes the MACs of an L2VNI, it first writes each static
@@ -26,10 +26,10 @@ Signed-off-by: Tamer Ahmed <tamerahmed@microsoft.com>
  1 file changed, 4 insertions(+), 2 deletions(-)
 
 diff --git a/zebra/zebra_evpn_mac.c b/zebra/zebra_evpn_mac.c
-index 0d88150f17..7a50e8cab2 100644
+index 5477c0d40c..fd167af404 100644
 --- a/zebra/zebra_evpn_mac.c
 +++ b/zebra/zebra_evpn_mac.c
-@@ -1398,9 +1398,11 @@ int zebra_evpn_sync_mac_dp_install(struct zebra_mac *mac, bool set_inactive,
+@@ -1446,9 +1446,11 @@ int zebra_evpn_sync_mac_dp_install(struct zebra_mac *mac, bool set_inactive,
  	struct interface *br_ifp;
  
  	/* If the ES-EVI doesn't exist defer install. When the ES-EVI is

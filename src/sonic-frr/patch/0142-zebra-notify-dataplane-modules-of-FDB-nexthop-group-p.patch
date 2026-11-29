@@ -1,6 +1,8 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Tamer Ahmed <tamerahmed@microsoft.com>
 Date: Wed, 19 Aug 2026 16:00:00 +0000
-Subject: [PATCH] zebra: notify dataplane modules of FDB nexthop group programming
+Subject: [PATCH 2/7] zebra: notify dataplane modules of FDB nexthop group
+ programming
 
 EVPN multihoming programs its Ethernet Segment nexthops and nexthop groups
 through kernel_upd_mac_nh() and kernel_upd_mac_nhg(), which reach the kernel
@@ -23,8 +25,12 @@ is identical.
 
 Signed-off-by: Tamer Ahmed <tamerahmed@microsoft.com>
 ---
+ zebra/rt.h         | 19 +++++++++++++++++++
+ zebra/rt_netlink.c | 32 ++++++++++++++++++++++++++++----
+ 2 files changed, 47 insertions(+), 4 deletions(-)
+
 diff --git a/zebra/rt.h b/zebra/rt.h
-index e2e0d1612e..c501ff4530 100644
+index 6eaeba0440..bec6472b81 100644
 --- a/zebra/rt.h
 +++ b/zebra/rt.h
 @@ -7,6 +7,7 @@
@@ -35,7 +41,7 @@ index e2e0d1612e..c501ff4530 100644
  #include "prefix.h"
  #include "if.h"
  #include "vlan.h"
-@@ -108,6 +109,24 @@ extern int kernel_upd_mac_nhg(uint32_t nhg_id, uint32_t nh_cnt,
+@@ -99,6 +100,24 @@ extern int kernel_upd_mac_nhg(uint32_t nhg_id, uint32_t nh_cnt,
  		struct nh_grp *nh_ids);
  extern int kernel_del_mac_nhg(uint32_t nhg_id);
  
@@ -61,10 +67,10 @@ index e2e0d1612e..c501ff4530 100644
   * Message batching interface.
   */
 diff --git a/zebra/rt_netlink.c b/zebra/rt_netlink.c
-index 42fa0b1894..6f958b5c27 100644
+index 618d7a1dc7..4534084abd 100644
 --- a/zebra/rt_netlink.c
 +++ b/zebra/rt_netlink.c
-@@ -81,6 +81,14 @@
+@@ -85,6 +85,14 @@
  
  DEFINE_MTYPE_STATIC(LIB, NH_SRV6, "Nexthop srv6");
  
@@ -79,7 +85,7 @@ index 42fa0b1894..6f958b5c27 100644
  static vlanid_t filter_vlan = 0;
  
  /* We capture whether the current kernel supports nexthop ids; by
-@@ -5360,23 +5368,39 @@ static int netlink_fdb_nhg_del(uint32_t nhg_id)
+@@ -5471,23 +5479,39 @@ static int netlink_fdb_nhg_del(uint32_t nhg_id)
  
  int kernel_upd_mac_nh(uint32_t nh_id, struct ipaddr *vtep_ip)
  {

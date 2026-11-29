@@ -1,6 +1,7 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Tamer Ahmed <tamerahmed@microsoft.com>
 Date: Mon, 10 Aug 2026 18:20:00 +0000
-Subject: [PATCH] zebra: track the FPM generation on locally learned MACs
+Subject: [PATCH 1/7] zebra: track the FPM generation on locally learned MACs
 
 fpmsyncd replays every local MAC after an FPM connect, stamping each with a
 generation carried in nlmsg_seq, then sends RTM_FPM_MAC_REPLAY_END. Without
@@ -18,11 +19,15 @@ sweep.
 
 Signed-off-by: Tamer Ahmed <tamerahmed@microsoft.com>
 ---
+ zebra/zebra_evpn_mac.c | 5 +++++
+ zebra/zebra_evpn_mac.h | 7 +++++++
+ 2 files changed, 12 insertions(+)
+
 diff --git a/zebra/zebra_evpn_mac.c b/zebra/zebra_evpn_mac.c
-index 8c7ab9d5be..59ba8e283b 100644
+index e282d5e873..5477c0d40c 100644
 --- a/zebra/zebra_evpn_mac.c
 +++ b/zebra/zebra_evpn_mac.c
-@@ -1823,6 +1823,11 @@ struct zebra_mac *zebra_evpn_proc_sync_mac_update(struct zebra_evpn *zevpn,
+@@ -1842,6 +1842,11 @@ struct zebra_mac *zebra_evpn_proc_sync_mac_update(struct zebra_evpn *zevpn,
  		else
  			SET_FLAG(new_flags, ZEBRA_MAC_LOCAL_INACTIVE);
  
@@ -35,10 +40,10 @@ index 8c7ab9d5be..59ba8e283b 100644
  			/* if mac-ip route do NOT update the peer flags
  			 * i.e. retain only flags as is
 diff --git a/zebra/zebra_evpn_mac.h b/zebra/zebra_evpn_mac.h
-index 93354613a6..6348fb9512 100644
+index 560dea4c61..83d873a83f 100644
 --- a/zebra/zebra_evpn_mac.h
 +++ b/zebra/zebra_evpn_mac.h
-@@ -78,6 +78,8 @@ struct zebra_mac {
+@@ -76,6 +76,8 @@ struct zebra_mac {
  #define ZEBRA_MAC_LOCAL_INACTIVE 0x800
  /* The MAC entry was created because of advertise_svi_mac */
  #define ZEBRA_MAC_SVI 0x1000
@@ -47,7 +52,7 @@ index 93354613a6..6348fb9512 100644
  
  #define ZEBRA_MAC_ALL_LOCAL_FLAGS (ZEBRA_MAC_LOCAL | ZEBRA_MAC_LOCAL_INACTIVE)
  #define ZEBRA_MAC_ALL_PEER_FLAGS                                               \
-@@ -141,6 +143,11 @@ struct zebra_mac {
+@@ -139,6 +141,11 @@ struct zebra_mac {
  	 */
  	uint32_t sync_neigh_cnt;
  

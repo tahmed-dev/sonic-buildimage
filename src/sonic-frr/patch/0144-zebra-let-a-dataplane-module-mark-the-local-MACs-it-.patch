@@ -1,7 +1,8 @@
-From 9edc758041a8be56c96eb2c92973f539860a78d1 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Tamer Ahmed <tamerahmed@microsoft.com>
 Date: Mon, 2 Nov 2026 08:58:02 -0800
-Subject: [PATCH] zebra: let a dataplane module mark the local MACs it writes
+Subject: [PATCH 4/7] zebra: let a dataplane module mark the local MACs it
+ writes
 
 In SONiC's FPM MAC sync mode a local MAC has two sources: the data
 plane, when the ASIC learnt it, and the control plane, when the Ethernet
@@ -41,11 +42,11 @@ Signed-off-by: Tamer Ahmed <tamerahmed@microsoft.com>
  2 files changed, 48 insertions(+)
 
 diff --git a/zebra/zebra_dplane.c b/zebra/zebra_dplane.c
-index 191e66eda9..3b1070e39e 100644
+index ce99f410b0..d3e848b4db 100644
 --- a/zebra/zebra_dplane.c
 +++ b/zebra/zebra_dplane.c
-@@ -5934,6 +5934,37 @@ enum zebra_dplane_result dplane_local_mac_add(const struct interface *ifp,
- 	return result;
+@@ -6159,6 +6159,37 @@ enum zebra_dplane_result dplane_l3mh_mac_pin(const struct interface *ifp,
+ 				 false, 0, DPLANE_MAC_SET_STATIC, seq);
  }
  
 +/*
@@ -63,7 +64,7 @@ index 191e66eda9..3b1070e39e 100644
 +		update_flags |= DPLANE_MAC_SET_STATIC;
 +
 +	return mac_update_common(DPLANE_OP_MAC_INSTALL, ifp, bridge_ifp, vid, mac, 0, &vtep_ip,
-+				 sticky, 0, update_flags);
++				 sticky, 0, update_flags, 0);
 +}
 +
 +/*
@@ -76,17 +77,17 @@ index 191e66eda9..3b1070e39e 100644
 +	struct ipaddr vtep_ip = { .ipa_type = IPADDR_NONE };
 +
 +	return mac_update_common(DPLANE_OP_MAC_DELETE, ifp, bridge_ifp, vid, mac, 0, &vtep_ip,
-+				 false, 0, DPLANE_MAC_LEARNT);
++				 false, 0, DPLANE_MAC_LEARNT, 0);
 +}
 +
  /*
   * Enqueue local mac del
   */
 diff --git a/zebra/zebra_dplane.h b/zebra/zebra_dplane.h
-index 787d4c5670..af3d0bcc16 100644
+index c9a21e90fb..81f363ad53 100644
 --- a/zebra/zebra_dplane.h
 +++ b/zebra/zebra_dplane.h
-@@ -271,6 +271,8 @@ enum dplane_op_e {
+@@ -276,6 +276,8 @@ enum dplane_op_e {
  #define DPLANE_MAC_WAS_STATIC   (1 << 1)
  #define DPLANE_MAC_SET_STATIC   (1 << 2)
  #define DPLANE_MAC_SET_INACTIVE (1 << 3)
@@ -95,7 +96,7 @@ index 787d4c5670..af3d0bcc16 100644
  
  /* Neigh update flags - dplane_neigh_info.update_flags */
  #define DPLANE_NEIGH_REMOTE       (1 << 0)
-@@ -1100,6 +1102,21 @@ enum zebra_dplane_result dplane_local_mac_add(const struct interface *ifp,
+@@ -1136,6 +1138,21 @@ enum zebra_dplane_result dplane_local_mac_add(const struct interface *ifp,
  					uint32_t set_static,
  					uint32_t set_inactive);
  

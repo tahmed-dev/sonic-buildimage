@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Tamer Ahmed <tamerahmed@microsoft.com>
 Date: Fri, 26 Jun 2026 17:38:00 +0000
-Subject: [PATCH] SONiC-ONLY: build SONiC FRR Redis interface
+Subject: [PATCH 3/7] SONiC-ONLY: build SONiC FRR Redis interface
 
 Build the SONiC FRR Redis interface as a standalone zebra dataplane
 module. The module publishes EVPN-MH dataplane state directly to APP_DB
@@ -9,8 +9,14 @@ and resolves Redis DB configuration through swss-common.
 
 Signed-off-by: Tamer Ahmed <tamerahmed@microsoft.com>
 ---
+ debian/control        |  4 +++-
+ debian/frr.install    |  1 +
+ tests/zebra/subdir.am | 13 +++++++++++++
+ zebra/subdir.am       |  6 ++++++
+ 4 files changed, 23 insertions(+), 1 deletion(-)
+
 diff --git a/debian/control b/debian/control
-index b30ac15e3d..19b4d04d70 100644
+index da8a9e85ef..e46ce45c27 100644
 --- a/debian/control
 +++ b/debian/control
 @@ -40,7 +40,9 @@ Build-Depends: bison,
@@ -37,7 +43,7 @@ index 375f0dadd7..97bd5723d2 100644
  usr/lib/*/frr/modules/zebra_fpm.so
  usr/lib/*/frr/modules/pathd_pcep.so
 diff --git a/tests/zebra/subdir.am b/tests/zebra/subdir.am
-index ca788cc7e6..8909fcbb1e 100644
+index 3a3fcdc048..afd6a68dfb 100644
 --- a/tests/zebra/subdir.am
 +++ b/tests/zebra/subdir.am
 @@ -15,6 +15,19 @@ EXTRA_DIST += \
@@ -58,13 +64,13 @@ index ca788cc7e6..8909fcbb1e 100644
 +	# end
 +
  if ZEBRA
- check_PROGRAMS += tests/zebra/test_lm_plugin
- endif
+ check_PROGRAMS += \
+ 	tests/zebra/test_evpn_l3mh_neigh \
 diff --git a/zebra/subdir.am b/zebra/subdir.am
-index d2dbe6114e..3d2ad89eb6 100644
+index 2099f3692f..c0f9aa51e6 100644
 --- a/zebra/subdir.am
 +++ b/zebra/subdir.am
-@@ -252,6 +252,12 @@ zebra_dplane_fpm_sonic_la_SOURCES = zebra/dplane_fpm_sonic.c zebra/fpm_mac.c
+@@ -256,6 +256,12 @@ zebra_dplane_fpm_sonic_la_SOURCES = zebra/dplane_fpm_sonic.c zebra/fpm_mac.c \
  zebra_dplane_fpm_sonic_la_LDFLAGS = $(MODULE_LDFLAGS)
  zebra_dplane_fpm_sonic_la_LIBADD  = -lnexthopgroup
  

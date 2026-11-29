@@ -1,8 +1,8 @@
-From 0acbbf80412123225fd40ec18a3516fd05f535f7 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Tamer Ahmed <tamerahmed@microsoft.com>
 Date: Tue, 3 Nov 2026 15:49:39 -0800
-Subject: [PATCH] zebra: flush a bridge port's extern_learn MACs in a VLAN it
- left
+Subject: [PATCH 5/7] zebra: flush a bridge port's extern_learn MACs in a VLAN
+ it left
 
 When a bridge port leaves a VLAN but stays in the bridge, the kernel
 removes the entries it learned there and keeps the extern_learn ones,
@@ -72,10 +72,10 @@ index bec6472b81..7ac83311ca 100644
  /*
   * FDB nexthop and nexthop-group programming does not build a dataplane
 diff --git a/zebra/rt_netlink.c b/zebra/rt_netlink.c
-index 053aef4217..e41922b61e 100644
+index 4534084abd..bf329139cc 100644
 --- a/zebra/rt_netlink.c
 +++ b/zebra/rt_netlink.c
-@@ -5484,4 +5484,54 @@ int kernel_del_mac_nhg(uint32_t nhg_id)
+@@ -5514,4 +5514,54 @@ int kernel_del_mac_nhg(uint32_t nhg_id)
  	return ret;
  }
  
@@ -162,6 +162,3 @@ index 75761906df..5b8aa30b1a 100644
  	}
  
  	zebra_evpn_bpp_if_update(zif);
--- 
-2.43.0
-

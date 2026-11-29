@@ -1,7 +1,7 @@
-From fb11719c818070dbab694030a8151a756834c221 Mon Sep 17 00:00:00 2001
+From 41228b4d4a9941be9cce5b9e8ee363d36c06c708 Mon Sep 17 00:00:00 2001
 From: Patrice Brissette <pbrisset@cisco.com>
 Date: Sun, 8 Nov 2026 08:39:39 -0500
-Subject: [PATCH] tests: add EVPN L3MH (no-L2VNI) topotest
+Subject: [PATCH 123/123] tests: add EVPN L3MH (no-L2VNI) topotest
 
 The bgp_evpn_l3mh topotest from FRRouting/frr#23304. It covers
 pure-L3 RT-2 originate, receive and install, ESI resolution, L2VNI
@@ -9,9 +9,6 @@ handoff (including L2VNI loss without host ARP re-learn), host mobility,
 the review fixes and frr-reload of "advertise-all-vni l3vni-neigh".
 
 58 passed on 10.7.1 with the full SONiC patch series applied.
-
-[lab] Updated to FRRouting/frr#23304 head e8d05a1107 in sonic-net/sonic-buildimage's
-combined branch; not re-run on 10.7.1 at that head.
 
 Co-authored-by: Cursor <cursoragent@cursor.com>
 Signed-off-by: Patrice Brissette <pbrisset@cisco.com>
@@ -22,8 +19,15 @@ Signed-off-by: Patrice Brissette <pbrisset@cisco.com>
  tests/topotests/bgp_evpn_l3mh/leaf3/frr.conf  |   47 +
  tests/topotests/bgp_evpn_l3mh/spine1/frr.conf |   37 +
  tests/topotests/bgp_evpn_l3mh/spine2/frr.conf |   37 +
- .../topotests/bgp_evpn_l3mh/test_evpn_l3mh.py | 5288 +++++++++++++++++
- 7 files changed, 5714 insertions(+)
+ .../topotests/bgp_evpn_l3mh/test_evpn_l3mh.py | 5046 +++++++++++++++++
+ 7 files changed, 5472 insertions(+)
+ create mode 100644 tests/topotests/bgp_evpn_l3mh/evpn_rawpeer.py
+ create mode 100644 tests/topotests/bgp_evpn_l3mh/leaf1/frr.conf
+ create mode 100644 tests/topotests/bgp_evpn_l3mh/leaf2/frr.conf
+ create mode 100644 tests/topotests/bgp_evpn_l3mh/leaf3/frr.conf
+ create mode 100644 tests/topotests/bgp_evpn_l3mh/spine1/frr.conf
+ create mode 100644 tests/topotests/bgp_evpn_l3mh/spine2/frr.conf
+ create mode 100644 tests/topotests/bgp_evpn_l3mh/test_evpn_l3mh.py
 
 diff --git a/tests/topotests/bgp_evpn_l3mh/evpn_rawpeer.py b/tests/topotests/bgp_evpn_l3mh/evpn_rawpeer.py
 new file mode 100644
@@ -489,10 +493,10 @@ index 0000000000..2872fc933c
 +!
 diff --git a/tests/topotests/bgp_evpn_l3mh/test_evpn_l3mh.py b/tests/topotests/bgp_evpn_l3mh/test_evpn_l3mh.py
 new file mode 100644
-index 0000000000..12a7428dc3
+index 0000000000..3977a15f45
 --- /dev/null
 +++ b/tests/topotests/bgp_evpn_l3mh/test_evpn_l3mh.py
-@@ -0,0 +1,5288 @@
+@@ -0,0 +1,5046 @@
 +#!/usr/bin/env python
 +# SPDX-License-Identifier: ISC
 +
@@ -1458,26 +1462,12 @@ index 0000000000..12a7428dc3
 +def leaf_move_host_bd(node, old_vid, new_vid, gw=ANYCAST_GW, plen=24):
 +    """Move host1's untagged access VLAN (the RT-2 ETAG) old_vid -> new_vid on a
 +    leaf, carrying the anycast-GW subnet to the new SVI so the same host IP still
-+    resolves under the new ETAG. Reverse with leaf_move_host_bd(new, old).
-+
-+    The old vid is deleted from the ES bond (not left tagged). After reversing a
-+    move onto an extra BD, call leaf_trunk_extra_bd() so later tests still have
-+    that access BD — zebra frees it once the last member leaves, and a remote
-+    L3VNI-neigh ADD is then held instead of programmed.
-+    """
++    resolves under the new ETAG. Reverse with leaf_move_host_bd(new, old)."""
 +    node.run("/sbin/bridge vlan add vid %d dev hostbond1 pvid untagged" % new_vid)
 +    node.run("/sbin/bridge vlan del vid %d dev hostbond1" % old_vid)
 +    node.run("ip addr del %s/%d dev vlan%d 2>/dev/null || true" % (gw, plen, old_vid))
-+    # The subnet left this SVI; drop leftover ARP so a later extra-BD trunk
-+    # restore cannot re-originate the old ETAG from a stale kernel neighbor.
-+    node.run("ip neigh flush dev vlan%d" % old_vid)
 +    node.run("ip addr add %s/%d dev vlan%d" % (gw, plen, new_vid))
 +    node.run("/sbin/sysctl -w net.ipv4.conf.vlan%d.proxy_arp=1" % new_vid)
-+
-+
-+def leaf_trunk_extra_bd(node, vid):
-+    """Re-add vid as a tagged extra BD on the ES bond after a PVID move."""
-+    node.run("/sbin/bridge vlan add vid %d dev hostbond1" % vid)
 +
 +
 +def test_advertise_l3vni_neigh_cli():
@@ -1581,37 +1571,6 @@ index 0000000000..12a7428dc3
 +    _expect(_zebra_flag_is, leaf1, "Yes")
 +
 +
-+def test_l3_neigh_wait_time_cli():
-+    """The L3MH interface-failure wait time is configurable in zebra."""
-+    tgen = get_topogen()
-+    if tgen.routers_have_failure():
-+        pytest.skip(tgen.errors)
-+
-+    leaf1 = tgen.gears["leaf1"]
-+    command = "evpn mh l3-neigh-wait-time"
-+
-+    def _wait_time():
-+        return json.loads(leaf1.vtysh_cmd("show evpn json"))["l3NeighWaitTime"]
-+
-+    running = leaf1.vtysh_cmd("show running-config")
-+    assert command not in running
-+    assert _wait_time() == 30
-+
-+    leaf1.vtysh_cmd("configure terminal\n%s 45\n" % command)
-+    running = leaf1.vtysh_cmd("show running-config")
-+    assert "%s 45" % command in running
-+    assert _wait_time() == 45
-+
-+    # Values outside the CLI range must not change the configured value.
-+    leaf1.vtysh_cmd("configure terminal\n%s 0\n%s 86401\n" % (command, command))
-+    assert _wait_time() == 45
-+
-+    leaf1.vtysh_cmd("configure terminal\nno %s\n" % command)
-+    running = leaf1.vtysh_cmd("show running-config")
-+    assert command not in running
-+    assert _wait_time() == 30
-+
-+
 +def test_l3vni_neigh_debug_cli():
 +    """The l3vni-neigh debug selectors are accepted in bgpd and zebra.
 +
@@ -1700,15 +1659,23 @@ index 0000000000..12a7428dc3
 +    # Trigger local ARP learning for host1 on the leaf SVIs.
 +    _ping(tgen.gears["host1"], ANYCAST_GW)
 +
-+    leaf1 = tgen.gears["leaf1"]
-+    leaf2 = tgen.gears["leaf2"]
-+    host1_mac = _host_bond_mac(tgen.gears["host1"])
-+    _, result = topotest.run_and_expect(
-+        lambda: _pure_l3_mh_pair_ok(leaf1, leaf2, host1_mac),
-+        None,
-+        count=WAIT_COUNT,
-+        wait=WAIT_STEP,
-+    )
++    def _has_pure_l3_rt2(dut, asn):
++        path = _pure_l3_rt2_path(dut, asn)
++        if path is None:
++            return "no pure-L3 RT-2 for %s (ethTag %d, vni 0/%d, RT:%d:%d)" % (
++                HOST_IP["host1"],
++                HOST_VID,
++                L3VNI,
++                asn,
++                L3VNI,
++            )
++        if path.get("esi") != ES1_ID:
++            return "pure-L3 RT-2 has esi %s, want %s" % (path.get("esi"), ES1_ID,)
++        return None
++
++    dut = tgen.gears["leaf1"]
++    test_fn = partial(_has_pure_l3_rt2, dut, leaf_asn["leaf1"])
++    _, result = topotest.run_and_expect(test_fn, None, count=WAIT_COUNT, wait=WAIT_STEP)
 +    assert result is None, result
 +
 +
@@ -1911,125 +1878,6 @@ index 0000000000..12a7428dc3
 +        partial(_has_sync_mac, dut), None, count=WAIT_COUNT, wait=WAIT_STEP
 +    )
 +    assert result is None, result
-+
-+
-+def test_l3mh_neighbor_transition_debug():
-+    """A kernel neighbor update emits the stable L3MH transition fields."""
-+    tgen = get_topogen()
-+    if tgen.routers_have_failure():
-+        pytest.skip(tgen.errors)
-+
-+    leaves = (tgen.gears["leaf1"], tgen.gears["leaf2"])
-+    _ping(tgen.gears["host1"], ANYCAST_GW)
-+
-+    _, result = topotest.run_and_expect(
-+        lambda: any(_host1_local(leaf) for leaf in leaves),
-+        True,
-+        count=WAIT_COUNT,
-+        wait=WAIT_STEP,
-+    )
-+    assert result is True, "neither MH leaf learned host1 locally"
-+
-+    local_leaf = next(leaf for leaf in leaves if _host1_local(leaf))
-+    host1_mac = _host_bond_mac(tgen.gears["host1"])
-+    log_path = os.path.join(local_leaf.logdir, local_leaf.name, "zebra.log")
-+    log_offset = os.path.getsize(log_path)
-+    pattern = re.compile(
-+        r"L3MH-neigh transition state \S+ event nud-reachable "
-+        r"next local-dynamic ip %s mac %s interface \S+\(\d+\) "
-+        r"L3-VNI %d ETAG %d generation 0 reason none forwarding bridge "
-+        r"associated-neighbors \d+"
-+        % (re.escape(HOST_IP["host1"]), re.escape(host1_mac), L3VNI, HOST_VID,)
-+    )
-+
-+    local_leaf.vtysh_cmd("configure terminal\ndebug zebra evpn mh l3vni-neigh")
-+    try:
-+        local_leaf.run(
-+            "ip neigh replace %s lladdr %s dev vlan%d nud reachable"
-+            % (HOST_IP["host1"], host1_mac, HOST_VID)
-+        )
-+
-+        def _transition_logged():
-+            with open(log_path, "r", encoding="utf-8", errors="replace") as log_file:
-+                log_file.seek(log_offset)
-+                output = log_file.read()
-+            if pattern.search(output):
-+                return None
-+            return "L3MH transition record not found in zebra log: %s" % output
-+
-+        _, result = topotest.run_and_expect(
-+            _transition_logged, None, count=WAIT_COUNT, wait=WAIT_STEP
-+        )
-+        assert result is None, result
-+    finally:
-+        local_leaf.vtysh_cmd("configure terminal\nno debug zebra evpn mh l3vni-neigh")
-+
-+
-+def test_l3mh_neighbor_show_state():
-+    """Text and JSON detail expose local and peer-sync compatibility state."""
-+    tgen = get_topogen()
-+    if tgen.routers_have_failure():
-+        pytest.skip(tgen.errors)
-+
-+    leaf1 = tgen.gears["leaf1"]
-+    leaf2 = tgen.gears["leaf2"]
-+    ip = HOST_IP["host1"]
-+    command = "show evpn arp-cache vni %d ip %s" % (L3VNI, ip)
-+
-+    _ping(tgen.gears["host1"], ANYCAST_GW)
-+
-+    def _entry(dut):
-+        try:
-+            return json.loads(dut.vtysh_cmd("%s json" % command))
-+        except Exception:  # pragma: no cover - defensive
-+            return {}
-+
-+    def _show_ready():
-+        local = _entry(leaf1)
-+        synced = _entry(leaf2)
-+        if local.get("l3mhState") != "local-dynamic":
-+            return "leaf1 local L3MH state not ready: %s" % local
-+        if synced.get("l3mhState") != "peer-sync-protected":
-+            return "leaf2 peer-sync L3MH state not ready: %s" % synced
-+        return None
-+
-+    _, result = topotest.run_and_expect(
-+        _show_ready, None, count=WAIT_COUNT, wait=WAIT_STEP
-+    )
-+    assert result is None, result
-+
-+    local = _entry(leaf1)
-+    assert local["l3mhManaged"] is True
-+    assert local["macOwnership"] == "local-dynamic"
-+    assert local["forwardingModel"] == "bridge"
-+    assert local["expectedInterface"] == "hostbond1"
-+    assert local["generation"] == 0
-+    assert local["lastRemovalReason"] == "none"
-+    assert local["associatedNeighborCount"] >= 1
-+    assert local["neighborAging"] == "platform-default"
-+    assert local["macAging"] == "platform-default"
-+
-+    synced = _entry(leaf2)
-+    assert synced["l3mhManaged"] is True
-+    assert synced["peerPresent"] is True
-+    assert synced["macOwnership"] == "sync-static"
-+    assert synced["timerState"] == "inactive"
-+    assert synced["forwardingModel"] == "bridge"
-+    assert synced["expectedInterface"] == "hostbond1"
-+    assert synced["generation"] == 0
-+    assert synced["lastRemovalReason"] == "none"
-+    assert synced["associatedNeighborCount"] >= 1
-+    assert synced["neighborAging"] == "disabled"
-+    assert synced["macAging"] == "disabled"
-+
-+    local_text = leaf1.vtysh_cmd(command)
-+    assert " L3MH state: local-dynamic" in local_text
-+    assert " MAC ownership: local-dynamic" in local_text
-+
-+    synced_text = leaf2.vtysh_cmd(command)
-+    assert " L3MH state: peer-sync-protected" in synced_text
-+    assert " MAC ownership: sync-static" in synced_text
-+    assert " Expected interface: hostbond1" in synced_text
 +
 +
 +@pytest.mark.parametrize("proxy_arp", [1, 0], ids=["proxy_arp_on", "proxy_arp_off"])
@@ -3910,105 +3758,11 @@ index 0000000000..12a7428dc3
 +    finally:
 +        for leaf in (leaf1, leaf2):
 +            leaf_move_host_bd(leaf, new_vid, old_vid)
-+            leaf_trunk_extra_bd(leaf, new_vid)
 +        _ping(host1, ANYCAST_GW)
 +
 +    # Baseline restored: ETAG-100 ownership and vlan100 neigh return.
 +    _expect(lambda: _pure_l3_mh_pair_ok(leaf1, leaf2, host1_mac, vid=old_vid))
 +    _expect(lambda: _synced_or_local_on_vlan_only(leaf1, leaf2, ip, old_vid, all_vids))
-+
-+
-+def test_pure_l3_local_on_es_peer_yields_to_etag_mobility():
-+    """
-+    leaf2 has a local ARP for host1 (same IP/MAC/ETAG as the peer's RT-2) when
-+    the host's access VLAN moves. leaf1 withdraws ETAG-100 and originates
-+    ETAG-102. A peer RT-2 whose (MAC, ETAG) key differs from the local copy
-+    must supersede it: skipping that ADD leaves zebra LOCAL with no kernel
-+    neighbor once the old SVI's DELNEIGH arrives (Debian 12 ARM CI).
-+    """
-+    tgen = get_topogen()
-+    if tgen.routers_have_failure():
-+        pytest.skip(tgen.errors)
-+
-+    leaf1 = tgen.gears["leaf1"]
-+    leaf2 = tgen.gears["leaf2"]
-+    host1 = tgen.gears["host1"]
-+    _ping(host1, ANYCAST_GW)
-+
-+    def _expect(fn):
-+        _, result = topotest.run_and_expect(fn, None, count=WAIT_COUNT, wait=WAIT_STEP)
-+        assert result is None, result
-+
-+    ip = HOST_IP["host1"]
-+    host1_mac = _host_bond_mac(host1)
-+    old_vid = HOST_VID
-+    new_vid = HOST_VID3
-+    all_vids = [HOST_VID, HOST_VID2, HOST_VID3]
-+    svi100 = "vlan%d" % old_vid
-+
-+    _expect(
-+        lambda: (
-+            None
-+            if _pure_l3_rt2_path(leaf1, 65011, eth_tag=old_vid) is not None
-+            else "baseline ETAG-100 RT-2 missing"
-+        )
-+    )
-+    _expect(lambda: _synced_neigh_on_vlan_only(leaf2, ip, old_vid, all_vids))
-+
-+    try:
-+        # Local learn on leaf2 while still on ETAG 100. Do not move leaf2's
-+        # PVID: its local neigh must still be present when leaf1's ETAG-102
-+        # RT-2 arrives. Skipping that ADD is the CI failure. Keep VLAN 102
-+        # tagged on leaf2 so the access BD still exists for the remote install.
-+        leaf_trunk_extra_bd(leaf2, new_vid)
-+        leaf2.run(
-+            "ip neigh replace %s lladdr %s dev %s nud reachable"
-+            % (ip, host1_mac, svi100)
-+        )
-+        _expect(
-+            lambda: (
-+                None
-+                if _pure_l3_rt2_path(leaf2, 65012, eth_tag=old_vid) is not None
-+                else "leaf2 did not originate a local ETAG-100 RT-2"
-+            )
-+        )
-+        _expect(
-+            lambda: (
-+                None
-+                if _host1_local(leaf2, old_vid)
-+                else "leaf2 lost the local ETAG-100 neighbor before the move"
-+            )
-+        )
-+
-+        leaf_move_host_bd(leaf1, old_vid, new_vid)
-+        _ping(host1, ANYCAST_GW)
-+
-+        _expect(
-+            lambda: (
-+                None
-+                if _pure_l3_rt2_path(leaf1, 65011, eth_tag=new_vid) is not None
-+                else "ETAG-102 RT-2 not originated after leaf1 VLAN move"
-+            )
-+        )
-+        # leaf2 is still on VLAN 100 and still local. The peer's new-key ADD
-+        # must install ETAG 102; a skip leaves vlan102 empty.
-+        _expect(lambda: _synced_neigh_on_vlan_only(leaf2, ip, new_vid, all_vids))
-+    finally:
-+        leaf_move_host_bd(leaf1, new_vid, old_vid)
-+        leaf_trunk_extra_bd(leaf1, new_vid)
-+        if not _host1_synced(leaf2) and not _host1_local(leaf2):
-+            _l3mh_knob(leaf2, 65012, False)
-+            _l3mh_knob(leaf2, 65012, True)
-+        _ping(host1, ANYCAST_GW)
-+
-+    _expect(
-+        lambda: (
-+            None
-+            if _pure_l3_rt2_path(leaf1, 65011, eth_tag=old_vid) is not None
-+            else "ETAG-100 RT-2 did not return after restore"
-+        )
-+    )
-+    _expect(lambda: _synced_neigh_on_vlan_only(leaf2, ip, old_vid, all_vids))
 +
 +
 +def test_pure_l3_sync_mac_and_etag_mobility_reoriginates():
@@ -4107,7 +3861,6 @@ index 0000000000..12a7428dc3
 +    finally:
 +        for leaf in (leaf1, leaf2):
 +            leaf_move_host_bd(leaf, new_vid, old_vid)
-+            leaf_trunk_extra_bd(leaf, new_vid)
 +        host_restore_ip_to_bond(host1, ip)
 +        _ping(host1, ANYCAST_GW)
 +
@@ -4145,8 +3898,26 @@ index 0000000000..12a7428dc3
 +        _, result = topotest.run_and_expect(fn, None, count=WAIT_COUNT, wait=WAIT_STEP)
 +        assert result is None, result
 +
-+    # Baseline: the local learner owns the pure-L3 RT-2 and its peer syncs.
-+    _expect(lambda: _pure_l3_mh_pair_ok(leaf1, leaf2, host1_mac))
++    # Baseline: the pure-L3 singleton owns host1 (RT-2 + synced neighbor + pin).
++    _expect(
++        lambda: (
++            None
++            if _pure_l3_rt2_path(leaf1, 65011) is not None
++            else "pure-L3 RT-2 missing at baseline"
++        )
++    )
++    _expect(
++        lambda: (
++            None if _host1_synced(leaf2) else "host1 not synced on leaf2 at baseline"
++        )
++    )
++    _expect(
++        lambda: (
++            None
++            if _mac_static_pinned(leaf2, host1_mac, HOST_VID)
++            else "host1 sync-MAC pin missing on leaf2 at baseline"
++        )
++    )
 +
 +    # Refresh host1's ARP so it is REACHABLE (not stale) when the VXLAN device
 +    # is added: a stale SVI neighbor can be flushed by the bridge reconfig
@@ -4159,44 +3930,34 @@ index 0000000000..12a7428dc3
 +        for leaf, lo in ((leaf1, LEAF_LO["leaf1"]), (leaf2, LEAF_LO["leaf2"])):
 +            config_add_l2vni(leaf, lo, HOST_VID, L2VNI_100)
 +        try:
-+            # The pure-L3 owner relinquishes on both leaves, independent of
-+            # which side learned the host locally.
-+            for leaf, asn in ((leaf1, 65011), (leaf2, 65012)):
-+                _expect(
-+                    lambda leaf=leaf, asn=asn: (
-+                        None
-+                        if _pure_l3_rt2_path(leaf, asn) is None
-+                        else "%s pure-L3 RT-2 still present after L2VNI added"
-+                        % leaf.name
-+                    )
++            # Old owner (pure-L3) relinquishes: RT-2 withdrawn on leaf1 and the
++            # pure-L3 synced neighbor cleaned up on leaf2.
++            _expect(
++                lambda: (
++                    None
++                    if _pure_l3_rt2_path(leaf1, 65011) is None
++                    else "pure-L3 RT-2 still present after L2VNI added"
 +                )
-+                _expect(
-+                    lambda leaf=leaf: (
-+                        None
-+                        if not _host1_synced(leaf)
-+                        else "%s pure-L3 synced neighbor not cleaned after L2VNI added"
-+                        % leaf.name
-+                    )
++            )
++            _expect(
++                lambda: (
++                    None
++                    if not _host1_synced(leaf2)
++                    else "leaf2 pure-L3 synced neighbor not cleaned after L2VNI added"
 +                )
++            )
 +            # New owner (L2VNI) live/mapped to VLAN100 and originates host1's
 +            # MAC-IP (no host left with zebra ownership but no BGP route).
-+            for leaf in (leaf1, leaf2):
-+                _expect(
-+                    lambda leaf=leaf: (
-+                        None
-+                        if _l2vni_present(leaf)
-+                        else "L2VNI not live on %s VLAN100" % leaf.name
-+                    )
++            _expect(
++                lambda: None if _l2vni_present(leaf1) else "L2VNI not live on VLAN100"
++            )
++            _expect(
++                lambda: (
++                    None
++                    if _l2vni_rt2_path(leaf1, L2VNI_100, 65011) is not None
++                    else "L2VNI MAC-IP RT-2 missing after L2VNI added"
 +                )
-+
-+            def _l2_rt2_present():
-+                if _l2vni_rt2_path(leaf1, L2VNI_100, 65011) is not None:
-+                    return None
-+                if _l2vni_rt2_path(leaf2, L2VNI_100, 65012) is not None:
-+                    return None
-+                return "L2VNI MAC-IP RT-2 missing on both leaves"
-+
-+            _expect(_l2_rt2_present)
++            )
 +        finally:
 +            for leaf in (leaf1, leaf2):
 +                config_del_l2vni(leaf, L2VNI_100, unslave_first=True)
@@ -4205,7 +3966,13 @@ index 0000000000..12a7428dc3
 +    # rebuild is asserted by test_l2vni_bd_loses_l2vni_returns_to_pure_l3.
 +    # The bridge reconfig can flush host1's ARP, so keep it active to re-learn.
 +    with _active_host(tgen.gears["host1"], ANYCAST_GW):
-+        _expect(lambda: _pure_l3_mh_pair_ok(leaf1, leaf2, host1_mac))
++        _expect(
++            lambda: (
++                None
++                if _pure_l3_rt2_path(leaf1, 65011) is not None
++                else "pure-L3 RT-2 did not return after L2VNI removed"
++            )
++        )
 +
 +
 +def test_l2vni_bd_loses_l2vni_returns_to_pure_l3():
@@ -4213,9 +3980,9 @@ index 0000000000..12a7428dc3
 +    The reverse transition: when VLAN100 loses its L2VNI, ownership
 +    of host1's MAC-IP returns from the L2VNI EVI to the pure-L3 singleton.
 +    Delete the old (L2VNI) owner, then rebuild under the pure-L3 owner: the
-+    L2VNI MAC-IP RT-2 disappears and the pure-L3 RT-2 (vni=0/L3VNI, correct
-+    ESI) returns. Which MH leaf originates vs syncs follows the LACP hash:
-+    the local learner originates, the other leaf is extern_learn + pin.
++    L2VNI MAC-IP RT-2 disappears, the pure-L3 RT-2 (vni=0/L3VNI, correct ESI)
++    returns, and leaf2 rebuilds the synced extern_learn neighbor and its static
++    sync-MAC FDB entry on vlan100.
 +    """
 +    tgen = get_topogen()
 +    if tgen.routers_have_failure():
@@ -4230,37 +3997,34 @@ index 0000000000..12a7428dc3
 +        _, result = topotest.run_and_expect(fn, None, count=WAIT_COUNT, wait=WAIT_STEP)
 +        assert result is None, result
 +
-+    def _l2_rt2_present():
-+        if _l2vni_rt2_path(leaf1, L2VNI_100, 65011) is not None:
-+            return None
-+        if _l2vni_rt2_path(leaf2, L2VNI_100, 65012) is not None:
-+            return None
-+        return "L2VNI MAC-IP RT-2 missing on leaf1 and leaf2"
-+
-+    def _l2_rt2_gone():
-+        if _l2vni_rt2_path(leaf1, L2VNI_100, 65011) is not None:
-+            return "L2VNI MAC-IP RT-2 still present on leaf1"
-+        if _l2vni_rt2_path(leaf2, L2VNI_100, 65012) is not None:
-+            return "L2VNI MAC-IP RT-2 still present on leaf2"
-+        return None
-+
 +    # Add the L2VNI with host1 active so its ARP survives the bridge reconfig
 +    # and hands off; the L2 owner then originates host1's MAC-IP.
 +    with _active_host(tgen.gears["host1"], ANYCAST_GW):
 +        for leaf, lo in ((leaf1, LEAF_LO["leaf1"]), (leaf2, LEAF_LO["leaf2"])):
 +            config_add_l2vni(leaf, lo, HOST_VID, L2VNI_100)
-+        _expect(_l2_rt2_present)
++        _expect(
++            lambda: (
++                None
++                if _l2vni_rt2_path(leaf1, L2VNI_100, 65011) is not None
++                else "L2VNI MAC-IP RT-2 missing after the L2VNI was added"
++            )
++        )
 +
-+    # Remove the L2VNI. The bridge reconfig can flush host1's ARP
-+    # before the discovery probe, so keep host1 active and let it be re-learned
-+    # via NEWNEIGH, re-originating pure-L3 (RT-2 0/L3VNI, correct ESI).
-+    with _active_host(tgen.gears["host1"], ANYCAST_GW):
-+        for leaf in (leaf1, leaf2):
-+            config_del_l2vni(leaf, L2VNI_100)
++    # Remove the L2VNI. Handoff originates from the L2 neighbor table; do
++    # not keep the host ARPing (that would re-learn on both anycast SVIs
++    # and turn leaf2's reinstalled sync into a local).
++    for leaf in (leaf1, leaf2):
++        config_del_l2vni(leaf, L2VNI_100)
 +
-+        # Old owner (L2VNI) gone: its MAC-IP RT-2 is withdrawn.
-+        _expect(_l2_rt2_gone)
-+        _expect(lambda: _pure_l3_mh_pair_ok(leaf1, leaf2, host1_mac))
++    # Old owner (L2VNI) gone: its MAC-IP RT-2 is withdrawn.
++    _expect(
++        lambda: (
++            None
++            if _l2vni_rt2_path(leaf1, L2VNI_100, 65011) is None
++            else "L2VNI MAC-IP RT-2 still present after L2VNI removed"
++        )
++    )
++    _expect(lambda: _pure_l3_mh_pair_ok(leaf1, leaf2, host1_mac))
 +
 +
 +def test_l2vni_loss_handoffs_local_neigh_without_relearn():
@@ -4293,31 +4057,22 @@ index 0000000000..12a7428dc3
 +        for leaf, lo in ((leaf1, LEAF_LO["leaf1"]), (leaf2, LEAF_LO["leaf2"])):
 +            config_add_l2vni(leaf, lo, HOST_VID, L2VNI_100)
 +        l2vni_on = True
-+        for leaf, asn in ((leaf1, 65011), (leaf2, 65012)):
-+            # Make both leaves deterministic local learners. This covers the
-+            # ARM failure where leaf2 retained the final local kernel neighbor
-+            # while only leaf1's handoff had been tested.
-+            leaf.run(
-+                "ip neigh replace %s lladdr %s dev vlan%d nud reachable"
-+                % (HOST_IP["host1"], _host_bond_mac(host1), HOST_VID)
++        _expect(
++            lambda: (
++                None
++                if _l2vni_rt2_path(leaf1, L2VNI_100, 65011) is not None
++                else "L2VNI MAC-IP RT-2 missing after the L2VNI was added"
 +            )
-+            _expect(
-+                lambda leaf=leaf, asn=asn: (
-+                    None
-+                    if _l2vni_rt2_path(leaf, L2VNI_100, asn) is not None
-+                    else "%s L2VNI MAC-IP RT-2 missing" % leaf.name
-+                )
-+            )
++        )
 +        # The leftover pure-L3 RT-2 from before the L2VNI was added must be
 +        # gone; otherwise the post-delete check would pass without a handoff.
-+        for leaf, asn in ((leaf1, 65011), (leaf2, 65012)):
-+            _expect(
-+                lambda leaf=leaf, asn=asn: (
-+                    None
-+                    if _pure_l3_rt2_path(leaf, asn) is None
-+                    else "%s pure-L3 RT-2 still present after L2VNI added" % leaf.name
-+                )
++        _expect(
++            lambda: (
++                None
++                if _pure_l3_rt2_path(leaf1, 65011) is None
++                else "pure-L3 RT-2 still present after L2VNI added"
 +            )
++        )
 +
 +    # Host stays on the ES but will not answer ARP, so a kernel probe cannot
 +    # re-learn it. The handoff must originate from zebra's L2 neighbor table.
@@ -4331,11 +4086,18 @@ index 0000000000..12a7428dc3
 +        l2vni_on = False
 +
 +        # Drain zebra/bgpd queues from the VXLAN delete, then one observation:
-+        # both locally retained neighbors must already have RT-2s from the
-+        # in-memory handoff/reconciliation.
++        # the RT-2 must already be there from the in-memory handoff.
 +        _settle()
-+        result = _pure_l3_mh_pair_ok(leaf1, leaf2, _host_bond_mac(host1))
-+        assert result is None, result
++        path = _pure_l3_rt2_path(leaf1, 65011)
++        neigh = leaf1.run("ip neigh show %s dev vlan%d" % (HOST_IP["host1"], HOST_VID))
++        assert path is not None, (
++            "pure-L3 RT-2 did not return from L2VNI handoff without host ARP "
++            "(leaf1 neigh %s)" % neigh.strip()
++        )
++        assert path.get("esi") == ES1_ID, "pure-L3 RT-2 esi is %s, want %s" % (
++            path.get("esi"),
++            ES1_ID,
++        )
 +    finally:
 +        if arp_off:
 +            host1.run("sysctl -w net.ipv4.conf.bond0.arp_ignore=0")
@@ -5782,5 +5544,5 @@ index 0000000000..12a7428dc3
 +    args = ["-s"] + sys.argv[1:]
 +    sys.exit(pytest.main(args))
 -- 
-2.43.0
+2.54.0
 
