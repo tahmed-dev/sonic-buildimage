@@ -33,6 +33,7 @@ Signed-off-by: Patrice Brissette <pbrisset@cisco.com>
  tests/zebra/subdir.am               |   11 +-
  tests/zebra/test_evpn_l3mh_neigh.c  |  278 ++++++
  tests/zebra/test_evpn_l3mh_neigh.py |   14 +
+ zebra/interface.c                   |    6 +-
  zebra/kernel_netlink.c              |   20 +-
  zebra/rib.h                         |    2 +
  zebra/rt_netlink.c                  |   58 +-
@@ -44,16 +45,16 @@ Signed-off-by: Patrice Brissette <pbrisset@cisco.com>
  zebra/zebra_evpn_mac.c              |   13 +-
  zebra/zebra_evpn_mh.c               |  115 ++-
  zebra/zebra_evpn_mh.h               |    8 +
- zebra/zebra_evpn_neigh.c            | 1758 +++++++++++++++++++++++++++++++----
- zebra/zebra_evpn_neigh.h            |  247 ++++-
+ zebra/zebra_evpn_neigh.c            | 1761 +++++++++++++++++++++++++++++++----
+ zebra/zebra_evpn_neigh.h            |  248 ++++-
  zebra/zebra_neigh.c                 |   57 +-
  zebra/zebra_neigh.h                 |    2 +
  zebra/zebra_ns.h                    |    1 +
  zebra/zebra_rib.c                   |   26 +-
  zebra/zebra_vty.c                   |   22 +
- zebra/zebra_vxlan.c                 |   33 +-
+ zebra/zebra_vxlan.c                 |   34 +-
  zebra/zebra_vxlan.h                 |    7 +-
- 36 files changed, 3145 insertions(+), 411 deletions(-)
+ 37 files changed, 3156 insertions(+), 411 deletions(-)
  create mode 100644 tests/zebra/test_evpn_l3mh_neigh.c
  create mode 100644 tests/zebra/test_evpn_l3mh_neigh.py
 
@@ -1454,6 +1455,26 @@ index 0000000000000000000000000000000000000000..46f8cc8cd8521ce788de801ce1105c61
 +TestEvpnL3mhNeigh.onesimple("L3MH probe result ordering passed.")
 +TestEvpnL3mhNeigh.onesimple("L3MH down-peering timer expiry passed.")
 +TestEvpnL3mhNeigh.onesimple("L3MH down-peering timer cancellation passed.")
+diff --git a/zebra/interface.c b/zebra/interface.c
+index cf524387a17a430dfed1e41e39fe9db6956a4403..0dc326dd439f33697f5353519ad7d5d13c4e4f20 100644
+--- a/zebra/interface.c
++++ b/zebra/interface.c
+@@ -862,12 +862,12 @@ void if_handle_vrf_change(struct interface *ifp, vrf_id_t vrf_id)
+ 	/* This is to issue an ADD, if needed. */
+ 	zebra_interface_vrf_update_add(ifp, old_vrf_id);
+ 
+-	if (ifp->info && IS_ZEBRA_IF_VLAN(ifp))
++	if (ifp->info && IS_ZEBRA_IF_VLAN(ifp)) {
+ 		zebra_evpn_l3vni_svi_vrf_change(ifp, old_vrf_id);
+ 
+-	/* an SVI moving VRF changes the VRF of its access VLAN */
+-	if (IS_ZEBRA_IF_VLAN(ifp))
++		/* An SVI moving VRF changes the VRF of its access VLAN. */
+ 		zebra_evpn_bpp_re_eval_schedule();
++	}
+ }
+ 
+ static void ipv6_ll_address_to_mac(struct in6_addr *address, uint8_t *mac)
 diff --git a/zebra/kernel_netlink.c b/zebra/kernel_netlink.c
 index d985ed02bf0a7d68e1385056010b7ae1d954a327..6825fa01a1f363a0d80f3347aa1222ac30119b50 100644
 --- a/zebra/kernel_netlink.c
@@ -2678,7 +2699,7 @@ index 58b498036edf3106f4a0188fe6926ece94169828..0b679395311e5c279fab1fe4a77935f9
  extern int zebra_evpn_mh_startup_delay_update(struct vty *vty,
  					      uint32_t duration,
 diff --git a/zebra/zebra_evpn_neigh.c b/zebra/zebra_evpn_neigh.c
-index 5cbd5a6c811d665d1ab500a14cea26d11642c4a7..e81a3eef7d2f4afa6d4527ce8e5f51c43b3d7d8c 100644
+index 5cbd5a6c811d665d1ab500a14cea26d11642c4a7..b6a73f71a1d9f165cd5d32d97846defbb85cd1a9 100644
 --- a/zebra/zebra_evpn_neigh.c
 +++ b/zebra/zebra_evpn_neigh.c
 @@ -19,6 +19,7 @@
@@ -3417,16 +3438,16 @@ index 5cbd5a6c811d665d1ab500a14cea26d11642c4a7..e81a3eef7d2f4afa6d4527ce8e5f51c4
  	if (!acc_bd || !acc_bd->vlan_zif || !acc_bd->vlan_zif->ifp)
  		return NULL;
  
-@@ -1044,147 +1473,679 @@ static struct interface *zebra_evpn_l3vni_etag_svi(vni_t l3vni, vlanid_t vid,
+@@ -1044,147 +1473,688 @@ static struct interface *zebra_evpn_l3vni_etag_svi(vni_t l3vni, vlanid_t vid,
  		return NULL;
  	}
  
 -	if (acc_bd_out)
 -		*acc_bd_out = acc_bd;
--	return acc_bd->vlan_zif->ifp;
-+	return acc_bd->vlan_zif->ifp;
-+}
-+
+ 	return acc_bd->vlan_zif->ifp;
+ }
+ 
+-static bool zebra_evpn_l3vni_sync_mac_user_cb(struct zebra_neigh *n, void *arg)
 +static struct interface *zebra_l3mh_sync_bond(ifindex_t bridge_ifindex, ifindex_t port)
 +{
 +	struct interface *bond = if_lookup_by_index_per_nsid(NS_DEFAULT, port);
@@ -3561,7 +3582,7 @@ index 5cbd5a6c811d665d1ab500a14cea26d11642c4a7..e81a3eef7d2f4afa6d4527ce8e5f51c4
 +static bool zebra_evpn_l3vni_peer_on_bd(const struct zebra_evpn_es *es,
 +					const struct zebra_evpn_access_bd *bd)
 +{
-+	return es && CHECK_FLAG(es->flags, ZEBRA_EVPNES_LOCAL) &&
++	return bd && es && CHECK_FLAG(es->flags, ZEBRA_EVPNES_LOCAL) &&
 +	       !CHECK_FLAG(es->flags, ZEBRA_EVPNES_BYPASS) && es->zif &&
 +	       listnode_lookup(bd->mbr_zifs, es->zif);
 +}
@@ -3794,17 +3815,10 @@ index 5cbd5a6c811d665d1ab500a14cea26d11642c4a7..e81a3eef7d2f4afa6d4527ce8e5f51c4
 +};
 +
 +static uint32_t l3mh_probe_delete_hash(const struct l3mh_probe_delete *d)
-+{
-+	return jhash_2words(d->ns_id, d->ifindex, ipaddr_hash(&d->ip));
- }
- 
--static bool zebra_evpn_l3vni_sync_mac_user_cb(struct zebra_neigh *n, void *arg)
-+static int l3mh_probe_delete_cmp(const struct l3mh_probe_delete *a,
-+				 const struct l3mh_probe_delete *b)
  {
 -	return n != arg && n->sync_mac_ifindex && IS_ZEBRA_NEIGH_ACTIVE(n) &&
 -	       CHECK_FLAG(n->flags, ZEBRA_NEIGH_REMOTE);
-+	return a->ns_id != b->ns_id || a->ifindex != b->ifindex || ipaddr_cmp(&a->ip, &b->ip);
++	return jhash_2words(d->ns_id, d->ifindex, ipaddr_hash(&d->ip));
  }
  
 -/* Find a remote pure-L3 neighbor, other than skip, that holds the static
@@ -3813,39 +3827,44 @@ index 5cbd5a6c811d665d1ab500a14cea26d11642c4a7..e81a3eef7d2f4afa6d4527ce8e5f51c4
 -static struct zebra_neigh *zebra_evpn_l3vni_sync_mac_user(struct zebra_evpn *zevpn,
 -							  const struct ethaddr *mac, vlanid_t vid,
 -							  struct zebra_neigh *skip)
-+DECLARE_HASH(l3mh_probe_delete, struct l3mh_probe_delete, item, l3mh_probe_delete_cmp,
-+	     l3mh_probe_delete_hash);
-+DEFINE_MTYPE_STATIC(ZEBRA, L3MH_PROBE_DELETE, "L3MH probe delete notification");
-+static struct l3mh_probe_delete_head l3mh_probe_deletes = INIT_HASH(l3mh_probe_deletes);
-+
-+static void l3mh_probe_delete_retire(struct l3mh_probe_delete *expected)
++static int l3mh_probe_delete_cmp(const struct l3mh_probe_delete *a,
++				 const struct l3mh_probe_delete *b)
  {
 -	return zebra_l3_nidx_walk(zevpn, mac, vid, zebra_evpn_l3vni_sync_mac_user_cb, skip);
-+	if (!expected->seq && !expected->expiry_seq) {
-+		l3mh_probe_delete_del(&l3mh_probe_deletes, expected);
-+		XFREE(MTYPE_L3MH_PROBE_DELETE, expected);
-+	}
++	return a->ns_id != b->ns_id || a->ifindex != b->ifindex || ipaddr_cmp(&a->ip, &b->ip);
  }
  
 -/* ES bond carrying the static sync-MAC FDB entry for (mac, vid), or 0. zebra
 - * never sees that entry as an FDB learn, so the MAC->port cache misses it.
 - */
 -ifindex_t zebra_evpn_l3vni_sync_mac_ifindex(vni_t l3vni, const struct ethaddr *mac, vlanid_t vid)
-+static bool zebra_evpn_l3vni_expiry_pending(ns_id_t ns_id, ifindex_t ifindex,
-+					    const struct ipaddr *ip)
++DECLARE_HASH(l3mh_probe_delete, struct l3mh_probe_delete, item, l3mh_probe_delete_cmp,
++	     l3mh_probe_delete_hash);
++DEFINE_MTYPE_STATIC(ZEBRA, L3MH_PROBE_DELETE, "L3MH probe delete notification");
++static struct l3mh_probe_delete_head l3mh_probe_deletes = INIT_HASH(l3mh_probe_deletes);
++
++void zebra_evpn_l3vni_neigh_terminate(void)
  {
 -	struct zebra_evpn *zevpn;
 -	struct zebra_neigh *n;
--
++	struct l3mh_probe_delete *pending;
+ 
 -	zevpn = zebra_evpn_l3_neigh_sync_lookup(l3vni);
 -	if (!zevpn)
 -		return 0;
-+	struct l3mh_probe_delete key = { .ns_id = ns_id, .ifindex = ifindex, .ip = *ip };
-+	struct l3mh_probe_delete *expected = l3mh_probe_delete_find(&l3mh_probe_deletes, &key);
++	while ((pending = l3mh_probe_delete_pop(&l3mh_probe_deletes)))
++		XFREE(MTYPE_L3MH_PROBE_DELETE, pending);
++	l3mh_probe_delete_fini(&l3mh_probe_deletes);
++}
  
 -	n = zebra_evpn_l3vni_sync_mac_user(zevpn, mac, vid, NULL);
 -	return n ? n->sync_mac_ifindex : 0;
-+	return expected && expected->expiry_seq;
++static void l3mh_probe_delete_retire(struct l3mh_probe_delete *expected)
++{
++	if (!expected->seq && !expected->expiry_seq) {
++		l3mh_probe_delete_del(&l3mh_probe_deletes, expected);
++		XFREE(MTYPE_L3MH_PROBE_DELETE, expected);
++	}
  }
  
 -/* Remove the local-ES sync-MAC FDB entry of a remote pure-L3 neighbor, if any.
@@ -3855,27 +3874,50 @@ index 5cbd5a6c811d665d1ab500a14cea26d11642c4a7..e81a3eef7d2f4afa6d4527ce8e5f51c4
 - * access BD, which a service VLAN move can remove.
 - */
 -static void zebra_evpn_l3vni_sync_mac_del(struct zebra_neigh *n)
-+static void zebra_evpn_l3vni_expiry_delete(struct zebra_neigh *n)
++static bool zebra_evpn_l3vni_expiry_pending(ns_id_t ns_id, ifindex_t ifindex,
++					    const struct ipaddr *ip)
  {
 -	struct interface *bond_ifp;
 -	struct zebra_if *bond_zif;
 -	struct interface *br_if;
 -	struct zebra_neigh *user;
--
++	struct l3mh_probe_delete key = { .ns_id = ns_id, .ifindex = ifindex, .ip = *ip };
++	struct l3mh_probe_delete *expected = l3mh_probe_delete_find(&l3mh_probe_deletes, &key);
+ 
 -	if (!n->sync_mac_ifindex)
 -		return;
++	return expected && expected->expiry_seq;
++}
+ 
+-	if (!IS_ZEBRA_NEIGH_ACTIVE(n)) {
+-		n->sync_mac_ifindex = 0;
+-		return;
+-	}
++static void zebra_evpn_l3vni_expiry_delete(struct zebra_neigh *n)
++{
 +	struct interface *ifp = if_lookup_by_index_per_nsid(NS_DEFAULT, n->ifindex);
 +	struct l3mh_probe_delete key, *expected;
 +	uint32_t seq;
  
--	if (!IS_ZEBRA_NEIGH_ACTIVE(n)) {
+-	user = zebra_evpn_l3vni_sync_mac_user(n->zevpn, &n->emac, n->eth_tag, n);
+-	if (user && user->sync_mac_ifindex == n->sync_mac_ifindex) {
 -		n->sync_mac_ifindex = 0;
 +	if (!ifp)
  		return;
 -	}
 -
--	user = zebra_evpn_l3vni_sync_mac_user(n->zevpn, &n->emac, n->eth_tag, n);
--	if (user && user->sync_mac_ifindex == n->sync_mac_ifindex) {
+-	/* The kernel keeps one FDB entry per (MAC, VLAN): give it back to the
+-	 * remaining user's bond instead of deleting it.
+-	 */
+-	if (user) {
+-		bond_ifp = if_lookup_by_index_per_ns(zebra_ns_lookup(NS_DEFAULT),
+-						     user->sync_mac_ifindex);
+-		bond_zif = bond_ifp ? bond_ifp->info : NULL;
+-		br_if = bond_zif ? bond_zif->brslave_info.br_if : NULL;
+-		if (bond_ifp && br_if)
+-			dplane_local_mac_add(bond_ifp, br_if, n->eth_tag, &n->emac,
+-					     false /* sticky */, 1 /* set_static */,
+-					     0 /* set_inactive */);
 -		n->sync_mac_ifindex = 0;
 +	key = (struct l3mh_probe_delete){ .ns_id = zebra_ns_lookup(ifp->vrf->vrf_id)->ns_id,
 +					  .ifindex = ifp->ifindex,
@@ -3895,33 +3937,18 @@ index 5cbd5a6c811d665d1ab500a14cea26d11642c4a7..e81a3eef7d2f4afa6d4527ce8e5f51c4
 +	expected->expiry_retried = false;
 +}
  
--	/* The kernel keeps one FDB entry per (MAC, VLAN): give it back to the
--	 * remaining user's bond instead of deleting it.
--	 */
--	if (user) {
--		bond_ifp = if_lookup_by_index_per_ns(zebra_ns_lookup(NS_DEFAULT),
--						     user->sync_mac_ifindex);
--		bond_zif = bond_ifp ? bond_ifp->info : NULL;
--		br_if = bond_zif ? bond_zif->brslave_info.br_if : NULL;
--		if (bond_ifp && br_if)
--			dplane_local_mac_add(bond_ifp, br_if, n->eth_tag, &n->emac,
--					     false /* sticky */, 1 /* set_static */,
--					     0 /* set_inactive */);
--		n->sync_mac_ifindex = 0;
--		return;
--	}
-+static bool zebra_evpn_l3vni_expiry_retry(struct l3mh_probe_delete *expected, vni_t vni)
-+{
-+	struct interface *ifp = if_lookup_by_index_per_nsid(expected->ns_id, expected->ifindex);
-+	vni_t current_vni;
-+	uint32_t seq;
- 
 -	bond_ifp = if_lookup_by_index_per_ns(zebra_ns_lookup(NS_DEFAULT), n->sync_mac_ifindex);
 -	bond_zif = bond_ifp ? bond_ifp->info : NULL;
 -	br_if = bond_zif ? bond_zif->brslave_info.br_if : NULL;
 -	if (bond_ifp && br_if)
 -		dplane_local_mac_del(bond_ifp, br_if, n->eth_tag, &n->emac);
 -	n->sync_mac_ifindex = 0;
++static bool zebra_evpn_l3vni_expiry_retry(struct l3mh_probe_delete *expected, vni_t vni)
++{
++	struct interface *ifp = if_lookup_by_index_per_nsid(expected->ns_id, expected->ifindex);
++	vni_t current_vni;
++	uint32_t seq;
++
 +	if (expected->expiry_retried || !zebra_evpn_l3vni_from_svi(ifp, &current_vni) ||
 +	    current_vni != vni)
 +		return false;
@@ -4201,7 +4228,7 @@ index 5cbd5a6c811d665d1ab500a14cea26d11642c4a7..e81a3eef7d2f4afa6d4527ce8e5f51c4
  }
  
  /* Re-program a held remote pure-L3 neighbor if its ETAG's BD can host it;
-@@ -1193,10 +2154,25 @@ static void zebra_evpn_l3vni_remote_neigh_uninstall(struct zebra_neigh *n)
+@@ -1193,10 +2163,25 @@ static void zebra_evpn_l3vni_remote_neigh_uninstall(struct zebra_neigh *n)
  static void zebra_evpn_l3vni_remote_neigh_reinstall(vni_t l3vni, struct zebra_neigh *n)
  {
  	struct zebra_evpn_access_bd *acc_bd = NULL;
@@ -4228,7 +4255,7 @@ index 5cbd5a6c811d665d1ab500a14cea26d11642c4a7..e81a3eef7d2f4afa6d4527ce8e5f51c4
  	if (!svi_ifp || !if_is_operative(svi_ifp) ||
  	    zebra_evpn_bd_evpn_mode(acc_bd) != ZEBRA_EVPN_BD_MODE_L3VNI_NEIGH) {
  		if (IS_ZEBRA_DEBUG_EVPN_MH_L3_NEIGH)
-@@ -1213,17 +2189,16 @@ static void zebra_evpn_l3vni_remote_neigh_reinstall(vni_t l3vni, struct zebra_ne
+@@ -1213,17 +2198,16 @@ static void zebra_evpn_l3vni_remote_neigh_reinstall(vni_t l3vni, struct zebra_ne
  		flags |= DPLANE_NTF_ROUTER;
  	n->ifindex = svi_ifp->ifindex;
  	ZEBRA_NEIGH_SET_ACTIVE(n);
@@ -4254,7 +4281,7 @@ index 5cbd5a6c811d665d1ab500a14cea26d11642c4a7..e81a3eef7d2f4afa6d4527ce8e5f51c4
  }
  
  /* Re-install the held remote pure-L3 neighbors of one access BD (ETAG). */
-@@ -1279,16 +2254,25 @@ void zebra_evpn_l3vni_svi_vrf_change(struct interface *ifp, vrf_id_t old_vrf_id)
+@@ -1279,16 +2263,25 @@ void zebra_evpn_l3vni_svi_vrf_change(struct interface *ifp, vrf_id_t old_vrf_id)
  					continue;
  
  				if (CHECK_FLAG(n->flags, ZEBRA_NEIGH_LOCAL) &&
@@ -4281,7 +4308,7 @@ index 5cbd5a6c811d665d1ab500a14cea26d11642c4a7..e81a3eef7d2f4afa6d4527ce8e5f51c4
  				}
  			}
  
-@@ -1328,16 +2312,20 @@ void zebra_evpn_l3vni_svi_addr_add(struct interface *ifp)
+@@ -1328,16 +2321,20 @@ void zebra_evpn_l3vni_svi_addr_add(struct interface *ifp)
  /* Fully tear down a remote pure-L3 neighbor: kernel state, DB entry, and the
   * singleton hold it took when installed.
   */
@@ -4306,7 +4333,7 @@ index 5cbd5a6c811d665d1ab500a14cea26d11642c4a7..e81a3eef7d2f4afa6d4527ce8e5f51c4
  }
  
  /*
-@@ -1354,11 +2342,12 @@ static void zebra_evpn_l3vni_remote_neigh_teardown(struct zebra_evpn *zevpn, str
+@@ -1354,11 +2351,12 @@ static void zebra_evpn_l3vni_remote_neigh_teardown(struct zebra_evpn *zevpn, str
   */
  void zebra_evpn_l3vni_remote_neigh_add(vni_t vni, const struct ipaddr *ip,
  				       const struct ethaddr *macaddr, vlanid_t eth_tag,
@@ -4321,7 +4348,7 @@ index 5cbd5a6c811d665d1ab500a14cea26d11642c4a7..e81a3eef7d2f4afa6d4527ce8e5f51c4
  	struct zebra_neigh *n;
  	struct zebra_evpn_es *es;
  	struct zebra_vrf *zvrf;
-@@ -1367,6 +2356,7 @@ void zebra_evpn_l3vni_remote_neigh_add(vni_t vni, const struct ipaddr *ip,
+@@ -1367,6 +2365,7 @@ void zebra_evpn_l3vni_remote_neigh_add(vni_t vni, const struct ipaddr *ip,
  	ifindex_t desired_mac_ifindex;
  	uint32_t flags;
  	bool install;
@@ -4329,7 +4356,7 @@ index 5cbd5a6c811d665d1ab500a14cea26d11642c4a7..e81a3eef7d2f4afa6d4527ce8e5f51c4
  
  	/* Honor the RX gate: ignore a queued or late ADD once the operator has
  	 * disabled l3vni-neigh (DEL is still processed for cleanup).
-@@ -1379,6 +2369,7 @@ void zebra_evpn_l3vni_remote_neigh_add(vni_t vni, const struct ipaddr *ip,
+@@ -1379,6 +2378,7 @@ void zebra_evpn_l3vni_remote_neigh_add(vni_t vni, const struct ipaddr *ip,
  	 * L2VNI-owned BD; linking the SVI re-installs it.
  	 */
  	svi_ifp = zebra_evpn_l3vni_etag_svi(vni, eth_tag, &acc_bd);
@@ -4337,7 +4364,7 @@ index 5cbd5a6c811d665d1ab500a14cea26d11642c4a7..e81a3eef7d2f4afa6d4527ce8e5f51c4
  
  	/* Desired local-ES sync-MAC pin (0 = none): only for a local ES on a
  	 * no-L2VNI BD. Computed from the incoming ESI so an ESI change is
-@@ -1395,13 +2386,109 @@ void zebra_evpn_l3vni_remote_neigh_add(vni_t vni, const struct ipaddr *ip,
+@@ -1395,13 +2395,109 @@ void zebra_evpn_l3vni_remote_neigh_add(vni_t vni, const struct ipaddr *ip,
  		return;
  
  	n = zebra_evpn_neigh_lookup(zevpn, ip);
@@ -4451,7 +4478,7 @@ index 5cbd5a6c811d665d1ab500a14cea26d11642c4a7..e81a3eef7d2f4afa6d4527ce8e5f51c4
  
  	if (!n) {
  		/* Keep the hold taken above as this neighbor's reference. */
-@@ -1421,21 +2508,16 @@ void zebra_evpn_l3vni_remote_neigh_add(vni_t vni, const struct ipaddr *ip,
+@@ -1421,21 +2517,16 @@ void zebra_evpn_l3vni_remote_neigh_add(vni_t vni, const struct ipaddr *ip,
  		 * re-resolving the ETAG's access BD: a service VLAN move can
  		 * remove the old BD, which would orphan the neighbor.
  		 */
@@ -4477,7 +4504,7 @@ index 5cbd5a6c811d665d1ab500a14cea26d11642c4a7..e81a3eef7d2f4afa6d4527ce8e5f51c4
  			zebra_evpn_l3vni_sync_mac_del(n);
  
  		memcpy(&n->emac, macaddr, ETH_ALEN);
-@@ -1448,8 +2530,9 @@ void zebra_evpn_l3vni_remote_neigh_add(vni_t vni, const struct ipaddr *ip,
+@@ -1448,8 +2539,9 @@ void zebra_evpn_l3vni_remote_neigh_add(vni_t vni, const struct ipaddr *ip,
  	else
  		UNSET_FLAG(n->flags, ZEBRA_NEIGH_ROUTER_FLAG);
  	n->eth_tag = eth_tag;
@@ -4488,7 +4515,7 @@ index 5cbd5a6c811d665d1ab500a14cea26d11642c4a7..e81a3eef7d2f4afa6d4527ce8e5f51c4
  
  	/* Hold, as reinstall does, while the BD is owned elsewhere (L2VNI) or
  	 * has no usable SVI.
-@@ -1475,7 +2558,8 @@ void zebra_evpn_l3vni_remote_neigh_add(vni_t vni, const struct ipaddr *ip,
+@@ -1475,7 +2567,8 @@ void zebra_evpn_l3vni_remote_neigh_add(vni_t vni, const struct ipaddr *ip,
  	if (is_router)
  		flags |= DPLANE_NTF_ROUTER;
  	ZEBRA_NEIGH_SET_ACTIVE(n);
@@ -4498,7 +4525,7 @@ index 5cbd5a6c811d665d1ab500a14cea26d11642c4a7..e81a3eef7d2f4afa6d4527ce8e5f51c4
  
  	if (IS_ZEBRA_DEBUG_EVPN_MH_L3_NEIGH)
  		zlog_debug("remote L3VNI-neigh add ip %pIA mac %pEA L3-VNI %u ETAG %u", ip,
-@@ -1484,18 +2568,26 @@ void zebra_evpn_l3vni_remote_neigh_add(vni_t vni, const struct ipaddr *ip,
+@@ -1484,18 +2577,26 @@ void zebra_evpn_l3vni_remote_neigh_add(vni_t vni, const struct ipaddr *ip,
  	/* (Re)install the local-ES sync-MAC against the ES bond (bridge master)
  	 * so routed delivery hits the exact port instead of flooding the VLAN.
  	 */
@@ -4536,7 +4563,7 @@ index 5cbd5a6c811d665d1ab500a14cea26d11642c4a7..e81a3eef7d2f4afa6d4527ce8e5f51c4
  }
  
  /* Withdraw a remote pure-L3 synced neighbor. A locally-learned neighbor for the
-@@ -1515,10 +2607,20 @@ void zebra_evpn_l3vni_remote_neigh_del(struct zebra_evpn *zevpn, const struct ip
+@@ -1515,10 +2616,20 @@ void zebra_evpn_l3vni_remote_neigh_del(struct zebra_evpn *zevpn, const struct ip
  	if (memcmp(&n->emac, macaddr, ETH_ALEN) || n->eth_tag != eth_tag)
  		return;
  
@@ -4560,7 +4587,7 @@ index 5cbd5a6c811d665d1ab500a14cea26d11642c4a7..e81a3eef7d2f4afa6d4527ce8e5f51c4
  }
  
  static void zebra_evpn_neigh_send_add_del_to_client(struct zebra_neigh *n,
-@@ -1787,11 +2889,22 @@ static struct zebra_neigh *zebra_evpn_neigh_add(struct zebra_evpn *zevpn,
+@@ -1787,11 +2898,22 @@ static struct zebra_neigh *zebra_evpn_neigh_add(struct zebra_evpn *zevpn,
  		 * its old MAC before the flags are reset below.
  		 */
  		zebra_evpn_local_neigh_deref_mac(n, false /* send_mac_update */);
@@ -4583,7 +4610,7 @@ index 5cbd5a6c811d665d1ab500a14cea26d11642c4a7..e81a3eef7d2f4afa6d4527ce8e5f51c4
  	n->flags = n_flags;
  	n->uptime = monotime(NULL);
  	n->gr_refresh_time = monotime(NULL);
-@@ -1809,6 +2922,8 @@ static struct zebra_neigh *zebra_evpn_neigh_add(struct zebra_evpn *zevpn,
+@@ -1809,6 +2931,8 @@ static struct zebra_neigh *zebra_evpn_neigh_add(struct zebra_evpn *zevpn,
   */
  int zebra_evpn_neigh_del(struct zebra_evpn *zevpn, struct zebra_neigh *n)
  {
@@ -4592,7 +4619,7 @@ index 5cbd5a6c811d665d1ab500a14cea26d11642c4a7..e81a3eef7d2f4afa6d4527ce8e5f51c4
  	zebra_evpn_local_neigh_unlink_mac(n, false /* send_mac_update */);
  
  	/* Cancel auto recovery */
-@@ -1816,6 +2931,7 @@ int zebra_evpn_neigh_del(struct zebra_evpn *zevpn, struct zebra_neigh *n)
+@@ -1816,6 +2940,7 @@ int zebra_evpn_neigh_del(struct zebra_evpn *zevpn, struct zebra_neigh *n)
  
  	/* Cancel proxy hold timer */
  	zebra_evpn_neigh_stop_hold_timer(n);
@@ -4600,7 +4627,7 @@ index 5cbd5a6c811d665d1ab500a14cea26d11642c4a7..e81a3eef7d2f4afa6d4527ce8e5f51c4
  
  	/* Free the VNI hash entry and allocated memory. */
  	zebra_neigh_db_del(zevpn->neigh_table, n);
-@@ -3049,6 +4165,265 @@ void zebra_evpn_clear_dup_neigh_hash(struct zebra_evpn *zevpn, struct zebra_neig
+@@ -3049,6 +4174,265 @@ void zebra_evpn_clear_dup_neigh_hash(struct zebra_evpn *zevpn, struct zebra_neig
  /*
   * Print a specific neighbor entry.
   */
@@ -4866,7 +4893,7 @@ index 5cbd5a6c811d665d1ab500a14cea26d11642c4a7..e81a3eef7d2f4afa6d4527ce8e5f51c4
  void zebra_evpn_print_neigh(const struct zebra_neigh *n, void *ctxt, json_object *json)
  {
  	struct vty *vty;
-@@ -3132,6 +4507,7 @@ void zebra_evpn_print_neigh(const struct zebra_neigh *n, void *ctxt, json_object
+@@ -3132,6 +4516,7 @@ void zebra_evpn_print_neigh(const struct zebra_neigh *n, void *ctxt, json_object
  						      sizeof(thread_buf),
  						      n->hold_timer));
  	}
@@ -4875,7 +4902,7 @@ index 5cbd5a6c811d665d1ab500a14cea26d11642c4a7..e81a3eef7d2f4afa6d4527ce8e5f51c4
  		if (n->mac && n->mac->es) {
  			if (json)
 diff --git a/zebra/zebra_evpn_neigh.h b/zebra/zebra_evpn_neigh.h
-index 4f59128b8490dc6a4e138a5e56e6e428682aa6d6..fc27368ea31e0a843fbe389a653aaff491d36c2b 100644
+index 4f59128b8490dc6a4e138a5e56e6e428682aa6d6..3b79e4c812dbc85ec3145014d815e7c3cc7d19f6 100644
 --- a/zebra/zebra_evpn_neigh.h
 +++ b/zebra/zebra_evpn_neigh.h
 @@ -23,6 +23,72 @@ extern "C" {
@@ -5113,7 +5140,7 @@ index 4f59128b8490dc6a4e138a5e56e6e428682aa6d6..fc27368ea31e0a843fbe389a653aaff4
  static inline bool zebra_neigh_cmp(const struct zebra_neigh *n1, const struct zebra_neigh *n2)
  {
  	return ipaddr_cmp(&n1->ip, &n2->ip);
-@@ -292,9 +498,17 @@ int zebra_evpn_local_neigh_update(struct zebra_evpn *zevpn,
+@@ -292,31 +498,57 @@ int zebra_evpn_local_neigh_update(struct zebra_evpn *zevpn,
  				  bool local_inactive, bool dp_static);
  int zebra_evpn_l3vni_local_neigh_update(struct interface *ifp, struct interface *br_if,
  					const struct ipaddr *ip, const struct ethaddr *macaddr,
@@ -5133,8 +5160,9 @@ index 4f59128b8490dc6a4e138a5e56e6e428682aa6d6..fc27368ea31e0a843fbe389a653aaff4
 +					       const struct ipaddr *ip, bool deleted);
  void zebra_evpn_l3vni_neigh_flush(struct zebra_evpn *zevpn);
  void zebra_evpn_l3vni_neigh_flush_all(void);
++void zebra_evpn_l3vni_neigh_terminate(void);
  void zebra_evpn_l3vni_neigh_handoff_bd(vni_t l3vni, vlanid_t vid, struct zebra_evpn *l2zevpn,
-@@ -302,21 +516,38 @@ void zebra_evpn_l3vni_neigh_handoff_bd(vni_t l3vni, vlanid_t vid, struct zebra_e
+ 				       struct interface *svi_ifp);
  void zebra_evpn_l2vni_neigh_handoff_to_l3(struct zebra_evpn *l2zevpn, struct interface *svi_ifp);
  void zebra_evpn_l3vni_neigh_readvertise_mac(vni_t l3vni, const struct ethaddr *macaddr,
  					    vlanid_t vid);
@@ -5454,7 +5482,7 @@ index 67b91a1af1e30e2620e4642d56e7956f09c6e8aa..e92ed27ac6d21e879dcf09721e54bc1f
  	install_element(CONFIG_NODE, &evpn_mh_redirect_off_cmd);
  
 diff --git a/zebra/zebra_vxlan.c b/zebra/zebra_vxlan.c
-index 0e7d1836c9edfd0cd44df5b7391ff4c00933f48f..385943a6921cffac7fa38d243f77fcda9bc8ec42 100644
+index 0e7d1836c9edfd0cd44df5b7391ff4c00933f48f..bc71777c0c0bc3a37fd05839d5ae160dc9f82a9f 100644
 --- a/zebra/zebra_vxlan.c
 +++ b/zebra/zebra_vxlan.c
 @@ -4376,9 +4376,8 @@ void zebra_vxlan_print_vnis_detail(struct vty *vty, struct zebra_vrf *zvrf,
@@ -5548,7 +5576,15 @@ index 0e7d1836c9edfd0cd44df5b7391ff4c00933f48f..385943a6921cffac7fa38d243f77fcda
  	zebra_evpn_bpp_re_eval_schedule();
  
  	/* Idempotent while enabled, so a bgpd (GR) reconnect that re-sends the
-@@ -6816,7 +6829,7 @@ static int zebra_evpn_cfg_clean_up(struct zserv *client)
+@@ -6332,6 +6345,7 @@ void zebra_vxlan_terminate(void)
+ {
+ 	struct zebra_neigh *n;
+ 
++	zebra_evpn_l3vni_neigh_terminate();
+ 	while ((n = zebra_neigh_db_pop(svd_nh_table)))
+ 		svd_nh_del_terminate(n);
+ 
+@@ -6816,7 +6830,7 @@ static int zebra_evpn_cfg_clean_up(struct zserv *client)
   */
  extern void zebra_vxlan_handle_result(struct zebra_dplane_ctx *ctx)
  {

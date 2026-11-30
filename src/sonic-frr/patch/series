@@ -57,11 +57,11 @@
 0133-zebra-don-t-map-a-VNI-less-VLAN-on-a-VLAN-aware-brid.patch
 0134-bgpd-zebra-lib-tools-EVPN-L3-multihoming-without-an-.patch
 0135-tests-add-EVPN-L3MH-no-L2VNI-topotest.patch
-# sonic-net/sonic-buildimage#30585 head cb23517c1d: EVPN bridge-port protection, FRR PR #24071
+# sonic-net/sonic-buildimage#30585 head 3ebfb1dd60: EVPN bridge-port protection, FRR PR #24071
 0136-bgpd-zebra-lib-EVPN-bridge-port-protection.patch
 0137-tests-add-EVPN-bridge-port-protection-topotest.patch
 0138-tests-move-configuration-load-logic.patch
-# sonic-net/sonic-buildimage#31131 head 53adc5753d: EVPN L3MH port-down handoff and recovery, FRR PR #24584
+# sonic-net/sonic-buildimage#31131 head 90e5ba8e3f: EVPN L3MH port-down handoff and recovery, FRR PR #24584
 0139-bgpd-zebra-EVPN-L3MH-port-handoff.patch
 0140-tests-cover-EVPN-L3MH-port-handoff.patch
 # [lab] parts 2, 3 and 5 (the lab's own 0139, probing a withdrawn pure-L3 sync, is replaced by #31131)
