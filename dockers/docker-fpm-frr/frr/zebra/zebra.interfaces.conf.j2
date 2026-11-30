@@ -50,8 +50,7 @@ link-detect
 {% for pc in PORTCHANNEL %}
 interface {{ pc }}
 link-detect
-{% set ethernet_segment = EVPN_ETHERNET_SEGMENT.get(pc, {}) if EVPN_ETHERNET_SEGMENT is defined else {} %}
-{% if ethernet_segment.get('bridge_port_protection', 'false') == 'true' %}
+{% if BRIDGE_PORT_PROTECTION is defined and pc in BRIDGE_PORT_PROTECTION %}
 evpn mh bridge-port-protection
 {% endif %}
 !

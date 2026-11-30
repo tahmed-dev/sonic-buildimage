@@ -7,12 +7,10 @@
         "PortChannel10": {},
         "PortChannel20": {}
     },
-    "EVPN_ETHERNET_SEGMENT": {
+    "BRIDGE_PORT_PROTECTION": {
         "PortChannel10": {
-            "bridge_port_protection": "true"
-        },
-        "PortChannel20": {
-            "bridge_port_protection": "false"
+            "protection_mode": "SOFTWARE",
+            "admin_mode": "PRIMARY"
         }
     }
 }

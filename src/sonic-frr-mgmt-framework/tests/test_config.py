@@ -37,26 +37,26 @@ def test_contructor():
 def test_evpn_bridge_port_protection_runtime_updates(run_cmd):
     from frrcfgd.frrcfgd import BGPConfigDaemon
     daemon = BGPConfigDaemon()
-    handler = daemon.evpn_ethernet_segment_handler
-    table = 'EVPN_ETHERNET_SEGMENT'
+    table = 'BRIDGE_PORT_PROTECTION'
     command = ['vtysh', '-c', 'configure terminal', '-c', 'interface PortChannel10']
 
-    assert (table, handler) in daemon.table_handler_list
+    handler = dict(daemon.table_handler_list)[table]
     daemon.subscribe_all()
     daemon.config_db.subscribe.assert_any_call(table, handler)
 
-    handler(table, 'PortChannel10', {'bridge_port_protection': 'true', 'df_pref': '100'})
-    run_cmd.assert_called_once_with(
-        table, command + ['-c', 'evpn mh bridge-port-protection'], True, ['zebra'])
-
     for data in (
-            {'bridge_port_protection': 'false', 'df_pref': '100'},
-            {'esi': 'AUTO', 'df_pref': '100'},
-            None):
+            {},
+            {'protection_mode': 'SOFTWARE', 'admin_mode': 'AUTO'},
+            {'protection_mode': 'SOFTWARE', 'admin_mode': 'PRIMARY'}):
         run_cmd.reset_mock()
         handler(table, 'PortChannel10', data)
         run_cmd.assert_called_once_with(
-            table, command + ['-c', 'no evpn mh bridge-port-protection'], True, ['zebra'])
+            table, command + ['-c', 'evpn mh bridge-port-protection'], True, ['zebra'])
+
+    run_cmd.reset_mock()
+    handler(table, 'PortChannel10', None)
+    run_cmd.assert_called_once_with(
+        table, command + ['-c', 'no evpn mh bridge-port-protection'], True, ['zebra'])
 
 
 @patch.dict('sys.modules', **mockmapping)
@@ -64,17 +64,39 @@ def test_evpn_bridge_port_protection_runtime_updates(run_cmd):
 def test_evpn_bridge_port_protection_rejects_invalid_input(run_cmd):
     from frrcfgd.frrcfgd import BGPConfigDaemon
     daemon = BGPConfigDaemon()
-    handler = daemon.evpn_ethernet_segment_handler
-    table = 'EVPN_ETHERNET_SEGMENT'
+    table = 'BRIDGE_PORT_PROTECTION'
+    handler = dict(daemon.table_handler_list)[table]
 
-    for key, data in (
-            ("PortChannel10' -c 'exit", {'bridge_port_protection': 'true'}),
-            ('Ethernet0', {'bridge_port_protection': 'true'}),
-            ('PortChannel10', {'bridge_port_protection': 'TRUE'}),
-            ('PortChannel10', {'bridge_port_protection': True})):
-        handler(table, key, data)
+    for key in ("PortChannel10' -c 'exit", 'Ethernet0', 'PortChannel10.100', None):
+        for data in ({'protection_mode': 'SOFTWARE'}, None):
+            handler(table, key, data)
 
     run_cmd.assert_not_called()
+
+
+@patch.dict('sys.modules', **mockmapping)
+@patch('frrcfgd.frrcfgd.g_run_command')
+def test_evpn_bridge_port_protection_replays_without_templates(run_cmd):
+    from frrcfgd.frrcfgd import BGPConfigDaemon
+    table = 'BRIDGE_PORT_PROTECTION'
+    db = MagicMock()
+    db.get_entry.return_value = {
+        'docker_routing_config_mode': 'unified',
+        'use_template_render_for_restore': 'false',
+    }
+    db.get_table.side_effect = lambda name: {
+        table: {'PortChannel10': {'protection_mode': 'SOFTWARE'}},
+    }.get(name, {})
+    db.serialize_key.side_effect = lambda key: key
+
+    with patch('frrcfgd.frrcfgd.ExtConfigDBConnector', return_value=db):
+        BGPConfigDaemon()
+
+    run_cmd.assert_called_once_with(
+        table,
+        ['vtysh', '-c', 'configure terminal', '-c', 'interface PortChannel10',
+         '-c', 'evpn mh bridge-port-protection'],
+        True, ['zebra'])
 
 
 @patch.dict('sys.modules', **mockmapping)
